@@ -1,0 +1,34 @@
+name: Release
+
+# Pushing a tag like v0.2.0 builds rcmd.exe on Windows and publishes it as
+# a GitHub release together with its SHA-256.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --locked --release -p rc-tui
+      - name: Package
+        run: |
+          Copy-Item target/release/rcmd.exe rcmd.exe
+          $hash = (Get-FileHash rcmd.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  rcmd.exe" | Out-File -Encoding ascii rcmd.exe.sha256
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$env:TAG" rcmd.exe rcmd.exe.sha256 --title "rcmd $env:TAG" --generate-notes

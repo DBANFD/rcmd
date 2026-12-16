@@ -49,6 +49,14 @@ impl Control {
         self.current.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
+    /// An error when a cancel was asked for, so `?` can stop a loop.
+    pub fn check(&self) -> io::Result<()> {
+        if self.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        Ok(())
+    }
+
     fn begin(&self, path: &Path) -> io::Result<()> {
         if self.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));

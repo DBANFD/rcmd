@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Local};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
@@ -26,16 +26,30 @@ use rc_core::state::{self, PaneState, State};
 use rc_core::search::{self, Found};
 use rc_core::{drives, read_dir, Entry, Nav, Pane, Request, Sort, SortKey};
 
+mod archive_view;
+mod config;
 mod viewer;
 
+use archive_view::{ArchiveView, Outcome};
+use config::{Action, Config, Theme};
+use std::sync::OnceLock;
 use viewer::Viewer;
+
+/// The colours in use, set once at start from the config file.
+static THEME: OnceLock<Theme> = OnceLock::new();
+
+fn theme() -> Theme {
+    THEME.get().copied().unwrap_or_default()
+}
 
 fn main() -> io::Result<()> {
     let state_path = state::default_path();
     let saved = state_path.as_deref().map(State::load).unwrap_or_default();
     // Folders given on the command line win over the remembered ones.
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    let mut app = App::new(saved, &args, state_path);
+    let config = Config::load();
+    let _ = THEME.set(config.theme);
+    let mut app = App::new(saved, &args, state_path, config);
     let mut terminal = ratatui::init();
     let result = app.run(&mut terminal);
     ratatui::restore();
@@ -65,6 +79,10 @@ struct App {
     check_running: bool,
     /// Folder sizes that were calculated on request, by full path.
     dir_sizes: HashMap<PathBuf, u64>,
+    config: Config,
+    /// A command typed at the command line, waiting to be run with the
+    /// screen handed back to the terminal.
+    pending_command: Option<(String, PathBuf)>,
     bookmarks: Vec<PathBuf>,
     /// Where folders, sort and bookmarks are remembered. None when no
     /// place for it could be found.
@@ -84,6 +102,7 @@ enum Dialog {
     Viewer(Viewer),
     Bookmarks { selected: usize },
     Properties(Box<Props>),
+    Archive(Box<ArchiveView>),
     /// Search hits. Enter goes to the selected one.
     Results { root: PathBuf, hits: Vec<PathBuf>, more: bool, selected: usize },
     /// Which form of the path goes to the clipboard.
@@ -145,6 +164,8 @@ enum InputAction {
     Move(Vec<PathBuf>),
     MakeDir,
     Search,
+    /// Run the text as a command in the active folder.
+    Run,
 }
 
 struct DriveMenu {
@@ -171,7 +192,7 @@ struct Job {
 }
 
 impl App {
-    fn new(saved: State, args: &[PathBuf], state_path: Option<PathBuf>) -> Self {
+    fn new(saved: State, args: &[PathBuf], state_path: Option<PathBuf>, config: Config) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let pane = |index: usize| {
             let remembered: &PaneState = &saved.panes[index];
@@ -197,7 +218,13 @@ impl App {
             panes: [pane(0), pane(1)],
             active: saved.active.min(1),
             page: 10,
-            status: String::new(),
+            // Say so when part of the config file could not be used.
+            status: match config.problems.as_slice() {
+                [] => String::new(),
+                [first, rest @ ..] => format!("Ignored {first} (and {} more)", rest.len()),
+            },
+            config,
+            pending_command: None,
             dialog: Dialog::None,
             job: None,
             bookmarks: saved.bookmarks,
@@ -240,6 +267,15 @@ impl App {
             self.take_background_results();
             self.take_loaded_folders();
             self.check_for_changes();
+            if let Some((command, dir)) = self.pending_command.take() {
+                // Give the screen back to the terminal while it runs.
+                ratatui::restore();
+                run_command(&command, &dir);
+                // A new terminal starts with empty buffers, so the next
+                // draw paints the whole screen again.
+                *terminal = ratatui::init();
+                self.reload_panes();
+            }
         }
         Ok(())
     }
@@ -351,6 +387,7 @@ impl App {
             }
             Dialog::Properties(_) => self.on_properties_key(key),
             Dialog::Results { .. } => self.on_results_key(key),
+            Dialog::Archive(_) => self.on_archive_key(key),
             Dialog::CopyPath { .. } => self.on_copy_path_key(key),
             Dialog::Help => self.dialog = Dialog::None,
         }
@@ -528,93 +565,106 @@ impl App {
         self.status.clear();
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let plain = !alt && !ctrl;
         let page = self.page.max(1) as isize;
         let pane = &mut self.panes[self.active];
         match key.code {
-            KeyCode::F(1) if alt => self.open_drive_menu(0),
-            KeyCode::F(2) if alt => self.open_drive_menu(1),
-            KeyCode::F(1) => self.dialog = Dialog::Help,
-            KeyCode::F(2) => self.show_properties(),
-            KeyCode::Char('c') if alt && !ctrl => self.compare_selected(),
-            KeyCode::Char('p') if ctrl && !alt => {
-                if let Some(entry) = pane.selected_entry() {
-                    self.dialog = Dialog::CopyPath { path: entry.path.clone() };
-                }
-            }
-            KeyCode::F(3) if !ctrl => self.view_selected(),
-            KeyCode::Left if alt => self.navigate(self.active, Nav::Back, None),
-            KeyCode::Right if alt => self.navigate(self.active, Nav::Forward, None),
-            KeyCode::F(7) if alt => self.ask_search(),
-            KeyCode::Char('f') if ctrl && !alt => self.ask_search(),
-            KeyCode::Char('d') if alt && !ctrl => self.compare_panes(),
-            KeyCode::Char('d') if ctrl && !alt => self.dialog = Dialog::Bookmarks { selected: 0 },
-            // Sort: Ctrl+F3 to Ctrl+F6 pick a mode (again to flip it), F9
-            // steps to the next mode and Shift+F9 flips the direction.
-            KeyCode::F(3) if ctrl => pane.sort_by(SortKey::Name),
-            KeyCode::F(4) if ctrl => pane.sort_by(SortKey::Extension),
-            KeyCode::F(5) if ctrl => pane.sort_by(SortKey::Modified),
-            KeyCode::F(6) if ctrl => pane.sort_by(SortKey::Size),
-            KeyCode::F(9) if shift => pane.reverse_sort(),
-            KeyCode::F(9) => pane.sort_by(pane.sort.key.next()),
-            KeyCode::F(10) => self.quit = true,
-            KeyCode::Char('q') if ctrl && !alt => self.quit = true,
+            // Movement and the basic keys are fixed.
             KeyCode::Tab => self.active = 1 - self.active,
-            KeyCode::Up => pane.move_by(-1),
-            KeyCode::Down => pane.move_by(1),
-            KeyCode::PageUp => pane.move_by(-page),
-            KeyCode::PageDown => pane.move_by(page),
-            KeyCode::Home => pane.select_first(),
-            KeyCode::End => pane.select_last(),
+            KeyCode::Up if plain => pane.move_by(-1),
+            KeyCode::Down if plain => pane.move_by(1),
+            KeyCode::PageUp if plain => pane.move_by(-page),
+            KeyCode::PageDown if plain => pane.move_by(page),
+            KeyCode::Home if plain => pane.select_first(),
+            KeyCode::End if plain => pane.select_last(),
             // Backspace edits the filter first, and goes up when there is none.
             KeyCode::Backspace if !pane.filter().is_empty() => pane.pop_filter(),
             KeyCode::Backspace => self.navigate(self.active, Nav::Up, None),
             // Esc drops the filter first, then the marks.
             KeyCode::Esc if !pane.filter().is_empty() => pane.clear_filter(),
             KeyCode::Esc => pane.clear_marks(),
-            KeyCode::Enter => self.open_selected(),
-            KeyCode::Insert => {
-                pane.toggle_mark();
-                pane.move_by(1);
-            }
-            KeyCode::Char('a') if ctrl && !alt => pane.mark_all(),
-            KeyCode::Char('r') if ctrl && !alt => self.navigate(self.active, Nav::Reload, None),
-            KeyCode::Char('h') if alt && !ctrl => {
-                pane.show_hidden = !pane.show_hidden;
-                self.navigate(self.active, Nav::Reload, None);
-            }
-            KeyCode::F(5) => self.ask_copy_or_move(false),
-            KeyCode::F(6) => self.ask_copy_or_move(true),
-            KeyCode::F(7) => {
-                self.dialog = Dialog::Input {
-                    title: "New folder".into(),
-                    value: String::new(),
-                    action: InputAction::MakeDir,
-                };
-            }
-            KeyCode::F(8) | KeyCode::Delete => {
-                let paths = pane.targets();
-                if !paths.is_empty() {
-                    self.dialog = Dialog::ConfirmDelete { paths };
-                }
-            }
-            _ => match typed_char(&key) {
+            KeyCode::Enter if plain => self.open_selected(),
+            // Everything else comes from the key bindings, and what is not
+            // bound is typed text.
+            _ => match (self.config.action(&key), typed_char(&key)) {
+                (Some(action), _) => self.perform(action),
                 // Space marks, like Insert, unless a filter is being typed.
                 // On a folder it also works out the folder's size.
-                Some(' ') if pane.filter().is_empty() => {
+                (None, Some(' ')) if pane.filter().is_empty() => {
                     self.measure_selected_folder();
                     let pane = &mut self.panes[self.active];
                     pane.toggle_mark();
                     pane.move_by(1);
                 }
                 // Any other typed character narrows the list.
-                Some(c) => pane.push_filter(c),
-                None => {}
+                (None, Some(c)) => pane.push_filter(c),
+                (None, None) => {}
             },
         }
         if let Some(error) = self.panes[self.active].error.take() {
             self.status = error;
         }
+    }
+
+    /// Carry out a bound action in the active pane.
+    fn perform(&mut self, action: Action) {
+        let pane = &mut self.panes[self.active];
+        match action {
+            Action::Help => self.dialog = Dialog::Help,
+            Action::Properties => self.show_properties(),
+            Action::View => self.view_selected(),
+            Action::Copy => self.ask_copy_or_move(false),
+            Action::Move => self.ask_copy_or_move(true),
+            Action::MakeDir => self.ask("New folder".into(), InputAction::MakeDir),
+            Action::Delete => {
+                let paths = pane.targets();
+                if !paths.is_empty() {
+                    self.dialog = Dialog::ConfirmDelete { paths };
+                }
+            }
+            Action::NextSort => pane.sort_by(pane.sort.key.next()),
+            Action::ReverseSort => pane.reverse_sort(),
+            Action::SortName => pane.sort_by(SortKey::Name),
+            Action::SortExtension => pane.sort_by(SortKey::Extension),
+            Action::SortDate => pane.sort_by(SortKey::Modified),
+            Action::SortSize => pane.sort_by(SortKey::Size),
+            Action::Quit => self.quit = true,
+            Action::Back => self.navigate(self.active, Nav::Back, None),
+            Action::Forward => self.navigate(self.active, Nav::Forward, None),
+            Action::Bookmarks => self.dialog = Dialog::Bookmarks { selected: 0 },
+            Action::Mark => {
+                pane.toggle_mark();
+                pane.move_by(1);
+            }
+            Action::MarkAll => pane.mark_all(),
+            Action::Reload => self.navigate(self.active, Nav::Reload, None),
+            Action::ToggleHidden => {
+                pane.show_hidden = !pane.show_hidden;
+                self.navigate(self.active, Nav::Reload, None);
+            }
+            Action::DriveLeft => self.open_drive_menu(0),
+            Action::DriveRight => self.open_drive_menu(1),
+            Action::CopyPath => {
+                if let Some(entry) = pane.selected_entry() {
+                    self.dialog = Dialog::CopyPath { path: entry.path.clone() };
+                }
+            }
+            Action::CompareFiles => self.compare_selected(),
+            Action::ComparePanes => self.compare_panes(),
+            Action::Search => {
+                let title = format!("Find by name below {} (* and ? allowed)", pane.cwd.display());
+                self.ask(title, InputAction::Search);
+            }
+            Action::CommandLine => {
+                let title = format!("Run in {}", pane.cwd.display());
+                self.ask(title, InputAction::Run);
+            }
+        }
+    }
+
+    /// Open an empty one line text box.
+    fn ask(&mut self, title: String, action: InputAction) {
+        self.dialog = Dialog::Input { title, value: String::new(), action };
     }
 
     /// Enter: go into a folder, or open a file with its default program.
@@ -624,21 +674,16 @@ impl App {
             self.navigate(self.active, Nav::Enter, None);
             return;
         }
+        if rc_core::archive::is_archive(&entry.name) {
+            match ArchiveView::open(&entry.path) {
+                Ok(view) => self.dialog = Dialog::Archive(Box::new(view)),
+                Err(err) => self.status = format!("Could not read {}: {err}", entry.name),
+            }
+            return;
+        }
         self.status = match ops::open_default(&entry.path) {
             Ok(()) => format!("Opened {}", entry.name),
             Err(err) => format!("Could not open {}: {err}", entry.name),
-        };
-    }
-
-    /// Alt+F7 or Ctrl+F: ask what to look for below the current folder.
-    fn ask_search(&mut self) {
-        self.dialog = Dialog::Input {
-            title: format!(
-                "Find by name below {} (* and ? allowed)",
-                self.panes[self.active].cwd.display()
-            ),
-            value: String::new(),
-            action: InputAction::Search,
         };
     }
 
@@ -651,6 +696,29 @@ impl App {
             let _ = tx.send(Bg::Found { root, found });
             Ok(())
         });
+    }
+
+    fn on_archive_key(&mut self, key: KeyEvent) {
+        let Dialog::Archive(view) = &mut self.dialog else { return };
+        match view.on_key(key) {
+            Outcome::Stay => {}
+            Outcome::Close => self.dialog = Dialog::None,
+            Outcome::Message(text) => self.status = text,
+            Outcome::View { name, bytes, total } => {
+                self.dialog = Dialog::Viewer(Viewer::from_bytes(name, bytes, total));
+            }
+            Outcome::Extract { inside } => {
+                // Unpack into the folder the other pane shows.
+                let archive = view.path.clone();
+                let dest = self.panes[1 - self.active].cwd.clone();
+                let what = if inside.is_empty() { "everything".to_string() } else { inside.clone() };
+                let label = format!("Unpack {what} to {}", dest.display());
+                self.dialog = Dialog::None;
+                self.start_job(label, JobKind::Transfer, move |control| {
+                    rc_core::archive::extract(&archive, &inside, &dest, control).map(|_| ())
+                });
+            }
+        }
     }
 
     fn on_results_key(&mut self, key: KeyEvent) {
@@ -819,6 +887,7 @@ impl App {
                 Err(err) => self.status = format!("New folder failed: {err}"),
             },
             InputAction::Search => self.start_search(value, base),
+            InputAction::Run => self.pending_command = Some((value, base)),
             InputAction::Copy(sources) => self.start_transfer(sources, &value, &base, false),
             InputAction::Move(sources) => self.start_transfer(sources, &value, &base, true),
         }
@@ -1024,6 +1093,7 @@ impl App {
             Dialog::Results { root, hits, more, selected } => {
                 draw_results(frame, main, root, hits, *more, *selected);
             }
+            Dialog::Archive(view) => view.draw(frame, main),
             Dialog::Properties(props) => {
                 draw_box(frame, main, "Properties", &properties_text(props));
             }
@@ -1077,9 +1147,9 @@ fn draw_pane(
     loading: Option<&Path>,
 ) {
     let border = if active {
-        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        Style::new().fg(theme().border).add_modifier(Modifier::BOLD)
     } else {
-        Style::new().fg(Color::DarkGray)
+        Style::new().fg(theme().inactive)
     };
     let size = human_size(pane.shown_size());
     let count = if pane.filter().is_empty() {
@@ -1099,13 +1169,13 @@ fn draw_pane(
     if !pane.filter().is_empty() {
         notes.push(Span::styled(
             format!(" filter: {} ", pane.filter()),
-            Style::new().fg(Color::Black).bg(Color::Yellow),
+            Style::new().fg(theme().cursor_text).bg(theme().marked),
         ));
     }
     if pane.marked_count() > 0 {
         notes.push(Span::styled(
             format!(" {} marked, {} ", pane.marked_count(), human_size(pane.marked_size())),
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::new().fg(theme().marked).add_modifier(Modifier::BOLD),
         ));
     }
     if !notes.is_empty() {
@@ -1117,9 +1187,9 @@ fn draw_pane(
         .iter()
         .map(|entry| entry_row(entry, pane.is_marked(entry), dir_sizes.get(&entry.path).copied()));
     let widths = [Constraint::Min(10), Constraint::Length(9), Constraint::Length(16)];
-    let header = Row::new(header_labels(pane.sort)).style(Style::new().fg(Color::Yellow));
+    let header = Row::new(header_labels(pane.sort)).style(Style::new().fg(theme().header));
     let highlight = if active {
-        Style::new().bg(Color::Cyan).fg(Color::Black)
+        Style::new().bg(theme().cursor).fg(theme().cursor_text)
     } else {
         Style::new().add_modifier(Modifier::UNDERLINED)
     };
@@ -1156,14 +1226,14 @@ fn header_labels(sort: Sort) -> [String; 3] {
 
 fn entry_row(entry: &Entry, marked: bool, dir_size: Option<u64>) -> Row<'static> {
     let (name, style) = if entry.is_dir {
-        (format!("{}/", entry.name), Style::new().fg(Color::White).add_modifier(Modifier::BOLD))
+        (format!("{}/", entry.name), Style::new().fg(theme().folder).add_modifier(Modifier::BOLD))
     } else {
         (entry.name.clone(), Style::new())
     };
     let style = if marked {
-        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        Style::new().fg(theme().marked).add_modifier(Modifier::BOLD)
     } else if entry.hidden {
-        style.fg(Color::DarkGray)
+        style.fg(theme().hidden)
     } else {
         style
     };
@@ -1195,7 +1265,7 @@ fn draw_drive_menu(frame: &mut Frame, pane_area: Rect, menu: &DriveMenu) {
         .map(|d| ListItem::new(d.display().to_string()));
     let list = List::new(items)
         .block(Block::bordered().title(" Drive "))
-        .highlight_style(Style::new().bg(Color::Cyan).fg(Color::Black));
+        .highlight_style(Style::new().bg(theme().cursor).fg(theme().cursor_text));
     let mut state = ListState::default().with_selected(Some(menu.selected));
     frame.render_widget(Clear, area);
     frame.render_stateful_widget(list, area, &mut state);
@@ -1287,6 +1357,8 @@ F3            view file            F4 in the viewer: text or hex
 Alt+C         compare the two files under the cursors
 Alt+D         mark what differs between the two panes
 Alt+F7/Ctrl+F find by name below this folder
+Ctrl+O        run a command in this folder
+Enter on a .zip browses it; F5 there unpacks to the other pane
 Space on a folder also works out its size
 F5            copy                 F6         move or rename
 F7            new folder           F8/Delete  recycle bin
@@ -1310,7 +1382,7 @@ fn draw_results(
         format!(" {} hits ", hits.len())
     };
     let block = Block::bordered()
-        .border_style(Style::new().fg(Color::Yellow))
+        .border_style(Style::new().fg(theme().dialog))
         .title(format!(" Found below {} ", root.display()))
         .title_bottom(" Enter go there  Esc close ")
         .title_bottom(Line::from(count).right_aligned());
@@ -1320,7 +1392,7 @@ fn draw_results(
     });
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::new().bg(Color::Cyan).fg(Color::Black));
+        .highlight_style(Style::new().bg(theme().cursor).fg(theme().cursor_text));
     let mut state = ListState::default().with_selected(Some(selected));
     frame.render_widget(Clear, area);
     frame.render_stateful_widget(list, area, &mut state);
@@ -1336,7 +1408,7 @@ fn draw_bookmarks(frame: &mut Frame, within: Rect, bookmarks: &[PathBuf], select
         height,
     };
     let block = Block::bordered()
-        .border_style(Style::new().fg(Color::Yellow))
+        .border_style(Style::new().fg(theme().dialog))
         .title(" Bookmarks ")
         .title_bottom(" Enter go  a add this folder  d remove  Esc close ");
     frame.render_widget(Clear, area);
@@ -1347,7 +1419,7 @@ fn draw_bookmarks(frame: &mut Frame, within: Rect, bookmarks: &[PathBuf], select
     let items = bookmarks.iter().map(|b| ListItem::new(b.display().to_string()));
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::new().bg(Color::Cyan).fg(Color::Black));
+        .highlight_style(Style::new().bg(theme().cursor).fg(theme().cursor_text));
     let mut state = ListState::default().with_selected(Some(selected));
     frame.render_stateful_widget(list, area, &mut state);
 }
@@ -1365,7 +1437,7 @@ fn draw_box(frame: &mut Frame, within: Rect, title: &str, text: &str) {
         height,
     };
     let block = Block::bordered()
-        .border_style(Style::new().fg(Color::Yellow))
+        .border_style(Style::new().fg(theme().dialog))
         .title(format!(" {title} "));
     frame.render_widget(Clear, area);
     frame.render_widget(
@@ -1391,11 +1463,49 @@ fn key_bar() -> Paragraph<'static> {
         spans.push(Span::styled(key, Style::new().add_modifier(Modifier::BOLD)));
         spans.push(Span::styled(
             format!(" {label} "),
-            Style::new().bg(Color::Cyan).fg(Color::Black),
+            Style::new().bg(theme().cursor).fg(theme().cursor_text),
         ));
         spans.push(Span::raw(" "));
     }
     Paragraph::new(Line::from(spans))
+}
+
+/// The shell call for a typed command line: `cmd.exe /C` on Windows with
+/// the text passed on exactly as typed, `sh -c` elsewhere.
+fn shell_command(command: &str, dir: &Path) -> std::process::Command {
+    use std::process::Command;
+
+    #[cfg(windows)]
+    let mut shell = {
+        use std::os::windows::process::CommandExt;
+        let exe = std::env::var_os("ComSpec").unwrap_or_else(|| "C:\\Windows\\System32\\cmd.exe".into());
+        let mut shell = Command::new(exe);
+        shell.arg("/C").raw_arg(command);
+        shell
+    };
+    #[cfg(not(windows))]
+    let mut shell = {
+        let mut shell = Command::new("sh");
+        shell.arg("-c").arg(command);
+        shell
+    };
+    shell.current_dir(dir);
+    shell
+}
+
+/// Run a command line in `dir` with the terminal in its normal state, then
+/// wait for Enter so the output can be read.
+fn run_command(command: &str, dir: &Path) {
+    use std::io::Write;
+
+    println!("{}> {command}", dir.display());
+    match shell_command(command, dir).status() {
+        Ok(status) => println!("\n[{status}]"),
+        Err(err) => println!("\nCould not start the command: {err}"),
+    }
+    print!("Press Enter to return to rcmd ");
+    let _ = io::stdout().flush();
+    let _ = io::stdin().read_line(&mut String::new());
 }
 
 /// The character a key press types, if it types one. Shift is fine, and
@@ -1511,6 +1621,21 @@ mod tests {
         assert!(text.contains("Signature   valid, signed by Example Corp"));
         assert!(text.contains("SHA-256     abc123"));
         assert!(text.contains("c copies the hash"));
+    }
+
+    #[test]
+    fn the_command_line_runs_in_the_given_folder() {
+        let dir = std::env::temp_dir().join(format!("rcmd-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Quotes, a pipe-free redirect and && must reach the shell as typed.
+        let output = super::shell_command("echo \"two words\" > made.txt && echo done", &dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("done"));
+        let written = std::fs::read_to_string(dir.join("made.txt")).unwrap();
+        assert!(written.contains("two words"), "{written:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

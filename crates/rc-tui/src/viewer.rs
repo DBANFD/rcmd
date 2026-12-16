@@ -12,7 +12,7 @@ use ratatui::Frame;
 use rc_core::view::{self, Loaded, HEX_WIDTH};
 
 /// How much of a file the viewer reads. Larger files show their start.
-const CAP: usize = 4 * 1024 * 1024;
+pub const CAP: usize = 4 * 1024 * 1024;
 
 pub struct Viewer {
     name: String,
@@ -41,6 +41,14 @@ impl Viewer {
             left: 0,
             page: 20,
         })
+    }
+
+    /// Show bytes that are already in memory, such as a file read out of
+    /// an archive. `total` is the full size when only the start was read.
+    pub fn from_bytes(name: String, bytes: Vec<u8>, total: u64) -> Self {
+        let hex = view::looks_binary(&bytes);
+        let lines = view::text_lines(&bytes);
+        Self { name, loaded: Loaded { bytes, total }, lines, hex, top: 0, left: 0, page: 20 }
     }
 
     fn rows(&self) -> usize {
@@ -82,7 +90,7 @@ impl Viewer {
         self.page = area.height.saturating_sub(2) as usize;
         let mode = if self.hex { "hex" } else { "text" };
         let part = if self.loaded.truncated() {
-            format!(", first {} MiB shown", CAP / (1024 * 1024))
+            format!(", first {} MiB shown", self.loaded.bytes.len().div_ceil(1024 * 1024))
         } else {
             String::new()
         };

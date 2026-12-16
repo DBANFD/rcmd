@@ -37,7 +37,7 @@ on the first run.
 | F1 | Key list |
 | Tab | Switch pane |
 | Up, Down, PgUp, PgDn, Home, End | Move the cursor |
-| Enter | Enter the selected folder, or open the file with its default program |
+| Enter | Enter the selected folder, browse a `.zip`, or open the file with its default program |
 | Backspace | Parent folder, cursor lands on the folder you left |
 | Alt+Left, Alt+Right | Back and forward through the folders this pane visited |
 | Ctrl+D | Bookmarks: Enter goes there, `a` adds the current folder, `d` removes |
@@ -56,6 +56,7 @@ on the first run.
 | Ctrl+P | Copy the path to the clipboard: full, quoted, name only, or folder |
 | Alt+C | Compare the files under the two cursors, byte for byte |
 | Alt+D | Mark what differs between the two panes: missing on the other side, different size, or newer |
+| Ctrl+O | Command line: run a command in the current folder, see its output, Enter returns |
 | Alt+F7, Ctrl+F | Find by name below the current folder. `*` and `?` work; without them the text may appear anywhere in the name. Enter on a hit goes to it |
 | F5 | Copy |
 | F6 | Move or rename |
@@ -89,6 +90,13 @@ The viewer reads the first 4 MiB of a file. It picks hex for binary files
 and text otherwise, understands UTF-8 and UTF-16, and replaces control
 characters so a file cannot send commands to the terminal.
 
+Enter on a `.zip` opens a browser for what is inside. Enter or F3 views a
+stored file, Backspace goes up, F5 unpacks the item under the cursor and `a`
+unpacks everything, both into the folder of the other pane. Unpacking never
+overwrites, and stored names that try to leave the target folder (`..`,
+absolute paths) are refused. This is a browser on top of the panes, not a
+pane of its own, so copy into an archive is not there.
+
 Folders are read on a background thread. A folder that answers within a
 blink just appears; a slow one (a network share, a huge folder) shows
 "loading" in the pane title while the keyboard keeps working. Both panes
@@ -107,17 +115,54 @@ rcmd remembers both folders, the sort mode, the hidden files setting and the
 bookmarks in `%APPDATA%\rcmd\state.txt` (set `RCMD_STATE_FILE` to use another
 file). Folders given on the command line win: `rcmd C:\left D:\right`.
 
+## Config file
+
+Optional. `%APPDATA%\rcmd\config.txt`, or the file named in
+`RCMD_CONFIG_FILE`. Anything left out keeps its default, and lines that are
+not understood are reported in the status line at start.
+
+    [colors]
+    # border, inactive, cursor, cursor-text, marked, folder, hidden,
+    # header, dialog. A colour name or #rrggbb.
+    cursor = blue
+    marked = #ffaa00
+
+    [keys]
+    # key = action, or key = none to unbind.
+    ctrl+h = toggle-hidden
+    shift+f5 = copy-path
+
+Keys are written like `f5`, `ctrl+f3`, `shift+f9`, `alt+h`, `insert`,
+`delete`, `alt+left`. A letter needs Ctrl or Alt, because plain typing
+filters the pane. Cursor keys, Enter, Backspace, Tab and Esc are fixed.
+
+Actions: `help`, `properties`, `view`, `copy`, `move`, `new-folder`,
+`delete`, `next-sort`, `reverse-sort`, `sort-name`, `sort-extension`,
+`sort-date`, `sort-size`, `quit`, `back`, `forward`, `bookmarks`, `mark`,
+`mark-all`, `reload`, `toggle-hidden`, `drive-left`, `drive-right`,
+`copy-path`, `compare-files`, `compare-panes`, `search`, `command-line`.
+
+## Downloads
+
+Every CI run on Windows uploads a release build as the artifact
+`rcmd-windows` (Actions tab, open a run, Artifacts). Pushing a tag like
+`v0.2.0` runs `.github/workflows/release.yml`, which builds `rcmd.exe` and
+publishes it as a GitHub release with its SHA-256. The file is not code
+signed.
+
 ## Roadmap
 
 Done: browsing, drives, file operations with an overwrite choice, opening
 files, filter and multi select, sort modes, viewer, history, bookmarks,
 remembered state, properties with hashes and Mark of the Web, copy path,
 file compare, folder sizes, background loading, auto refresh, search,
-comparing the two panes.
+comparing the two panes, command line, config file, zip browsing, release
+workflow.
 
 Next:
 
-1. Command line at the bottom, config file, archive browsing.
-2. Acting on search results as a list (copy, move, delete).
+1. Acting on search results as a list (copy, move, delete).
+2. Archives as real panes, and more formats than zip.
 3. Byte level progress for single large files.
-4. Graphical front end on the same core.
+4. Code signing for releases.
+5. Graphical front end on the same core.

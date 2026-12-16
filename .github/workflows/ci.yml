@@ -34,3 +34,13 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked -- --nocapture
+      - name: Release build
+        if: runner.os == 'Windows'
+        run: cargo build --locked --release -p rc-tui
+      - name: Upload rcmd.exe
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rcmd-windows
+          path: target/release/rcmd.exe
+          if-no-files-found: error
