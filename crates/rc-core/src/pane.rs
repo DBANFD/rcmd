@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::entry::{read_dir, Entry};
+use crate::entry::{read_dir, sort_entries, Entry, Sort, SortKey};
 
 /// State of one file pane: where it is, what it shows, what is selected.
 #[derive(Debug)]
@@ -11,6 +11,8 @@ pub struct Pane {
     pub entries: Vec<Entry>,
     pub selected: usize,
     pub show_hidden: bool,
+    /// How the rows are ordered. Kept when the folder changes.
+    pub sort: Sort,
     /// Set when the last listing failed (access denied and so on).
     pub error: Option<String>,
     /// Everything in the folder, before the filter.
@@ -27,6 +29,7 @@ impl Pane {
             entries: Vec::new(),
             selected: 0,
             show_hidden: false,
+            sort: Sort::default(),
             error: None,
             all: Vec::new(),
             filter: String::new(),
@@ -41,7 +44,8 @@ impl Pane {
     pub fn reload(&mut self) {
         let keep = self.selected_entry().map(|e| e.name.clone());
         match read_dir(&self.cwd, self.show_hidden) {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                sort_entries(&mut entries, self.sort);
                 self.all = entries;
                 self.error = None;
             }
@@ -108,7 +112,8 @@ impl Pane {
     /// Returns true on success.
     pub fn change_dir(&mut self, dir: PathBuf) -> bool {
         match read_dir(&dir, self.show_hidden) {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                sort_entries(&mut entries, self.sort);
                 self.cwd = dir;
                 self.all = entries;
                 self.filter.clear();
@@ -134,6 +139,29 @@ impl Pane {
         if let Some(index) = self.entries.iter().position(|e| e.name == name) {
             self.selected = index;
         }
+    }
+
+    /// Sort by `key`. Asking for the key that is already active flips the
+    /// direction. The cursor stays on the same entry.
+    pub fn sort_by(&mut self, key: SortKey) {
+        let reverse = self.sort.key == key && !self.sort.reverse;
+        self.set_sort(Sort { key, reverse });
+    }
+
+    /// Flip the direction of the current sort.
+    pub fn reverse_sort(&mut self) {
+        self.set_sort(Sort { reverse: !self.sort.reverse, ..self.sort });
+    }
+
+    fn set_sort(&mut self, sort: Sort) {
+        self.sort = sort;
+        sort_entries(&mut self.all, sort);
+        self.refilter();
+    }
+
+    /// Total size of the files on screen. Folders count as zero.
+    pub fn shown_size(&self) -> u64 {
+        self.entries.iter().map(|e| e.size).sum()
     }
 
     // Filter: only names that contain the typed text are shown.
@@ -308,6 +336,54 @@ mod tests {
         assert!(pane.enter());
         assert_eq!(pane.filter(), "");
         assert_eq!(pane.marked_count(), 0);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sorting_keeps_the_cursor_and_survives_a_folder_change() {
+        let root = scratch("sort");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("big.txt"), vec![0u8; 300]).unwrap();
+        fs::write(root.join("mid.log"), vec![0u8; 20]).unwrap();
+        fs::write(root.join("small.txt"), b"1").unwrap();
+        fs::write(root.join("sub/one.txt"), b"1").unwrap();
+        fs::write(root.join("sub/two.txt"), b"12345").unwrap();
+
+        let names = |pane: &Pane| -> Vec<String> {
+            pane.entries.iter().map(|e| e.name.clone()).collect()
+        };
+        let mut pane = Pane::new(root.clone());
+        assert_eq!(pane.shown_size(), 321);
+        pane.select_name("mid.log");
+
+        pane.sort_by(SortKey::Size);
+        assert_eq!(names(&pane), ["sub", "big.txt", "mid.log", "small.txt"]);
+        assert_eq!(pane.selected_entry().unwrap().name, "mid.log");
+
+        // The same key again flips the direction; folders stay on top.
+        pane.sort_by(SortKey::Size);
+        assert_eq!(names(&pane), ["sub", "small.txt", "mid.log", "big.txt"]);
+        pane.reverse_sort();
+        assert_eq!(names(&pane), ["sub", "big.txt", "mid.log", "small.txt"]);
+
+        // The filter and a reload keep the order.
+        pane.push_filter('t');
+        assert_eq!(names(&pane), ["big.txt", "small.txt"]);
+        assert_eq!(pane.shown_size(), 301);
+        pane.clear_filter();
+        pane.reload();
+        assert_eq!(names(&pane), ["sub", "big.txt", "mid.log", "small.txt"]);
+
+        // Still by size inside another folder.
+        pane.select_name("sub");
+        assert!(pane.enter());
+        assert_eq!(names(&pane), ["two.txt", "one.txt"]);
+
+        // A different key starts in its normal direction.
+        pane.sort_by(SortKey::Name);
+        assert_eq!(pane.sort, Sort { key: SortKey::Name, reverse: false });
+        assert_eq!(names(&pane), ["one.txt", "two.txt"]);
 
         fs::remove_dir_all(&root).unwrap();
     }

@@ -9,5 +9,5 @@ pub mod ops;
 mod pane;
 
 pub use drives::drives;
-pub use entry::{read_dir, Entry};
+pub use entry::{read_dir, sort_entries, Entry, Sort, SortKey};
 pub use pane::Pane;

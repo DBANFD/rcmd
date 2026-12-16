@@ -42,6 +42,9 @@ Both panes start in the current directory.
 | Ctrl+A | Mark every row on screen |
 | Esc | Clear the filter, and when there is none, clear the marks |
 | Alt+H | Show or hide hidden files |
+| F9 | Next sort mode: name, extension, size, date |
+| Shift+F9 | Flip the sort direction |
+| Ctrl+F3, Ctrl+F4, Ctrl+F5, Ctrl+F6 | Sort by name, extension, date, size. The same key again flips the direction |
 | Ctrl+R | Reload the pane |
 | Alt+F1, Alt+F2 | Drive menu for the left or right pane (type a letter to jump) |
 | F5 | Copy |
@@ -49,6 +52,11 @@ Both panes start in the current directory.
 | F7 | New folder |
 | F8, Delete | Delete to the recycle bin, after a confirm |
 | F10, Ctrl+Q | Quit |
+
+Folders always stay above files. Size sorts largest first and date newest
+first; name and extension sort A to Z. The arrow in the column header shows
+the direction, and each pane keeps its own sort when you change folder. The
+pane footer shows the item count and the total size of the files listed.
 
 F5, F6 and F8 act on the marked entries, or on the entry under the cursor
 when nothing is marked. Marks stay when the filter hides their rows, so you
@@ -72,7 +80,7 @@ was already copied.
    for single large files. Moving to `IFileOperation` would give both.
 2. Done: open files with the default program on Enter.
 3. Done: multi select and type to filter.
-4. Sort modes (name, extension, size, date) and a size total in the pane footer.
+4. Done: sort modes and a size total in the pane footer.
 5. Refresh when a folder changes on disk, and background loading for very
    large or slow folders.
 6. Viewer (F3), command line at the bottom, bookmarks.

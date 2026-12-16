@@ -17,8 +17,8 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
 }
 
-/// List a directory: directories first, then files, each sorted by name
-/// without regard to case. Entries that cannot be read are skipped, so one
+/// List a directory in the default order: directories first, then files,
+/// each sorted by name without regard to case. Entries that cannot be read are skipped, so one
 /// locked file never hides the rest of the folder.
 pub fn read_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
@@ -51,15 +51,79 @@ pub fn read_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             modified: meta.as_ref().and_then(|m| m.modified().ok()),
         });
     }
-    entries.sort_by(compare);
+    sort_entries(&mut entries, Sort::default());
     Ok(entries)
 }
 
-fn compare(a: &Entry, b: &Entry) -> Ordering {
-    b.is_dir
-        .cmp(&a.is_dir)
-        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+/// What a pane is ordered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortKey {
+    #[default]
+    Name,
+    Extension,
+    Size,
+    Modified,
+}
+
+impl SortKey {
+    /// The key after this one, for a "next sort mode" key.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Name => Self::Extension,
+            Self::Extension => Self::Size,
+            Self::Size => Self::Modified,
+            Self::Modified => Self::Name,
+        }
+    }
+}
+
+/// A sort key and a direction. The normal direction is A to Z for name and
+/// extension, largest first for size and newest first for date, because
+/// that is what one usually wants to see at the top. `reverse` flips it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sort {
+    pub key: SortKey,
+    pub reverse: bool,
+}
+
+/// Order entries for display. Folders always come before files. Entries
+/// that are equal on the key fall back to name order.
+pub fn sort_entries(entries: &mut [Entry], sort: Sort) {
+    entries.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            let by_key = match sort.key {
+                SortKey::Name => Ordering::Equal,
+                SortKey::Extension => extension(a).cmp(&extension(b)),
+                SortKey::Size => b.size.cmp(&a.size),
+                SortKey::Modified => b.modified.cmp(&a.modified),
+            };
+            let ordered = by_key.then_with(|| by_name(a, b));
+            if sort.reverse {
+                ordered.reverse()
+            } else {
+                ordered
+            }
+        })
+    });
+}
+
+fn by_name(a: &Entry, b: &Entry) -> Ordering {
+    a.name
+        .to_lowercase()
+        .cmp(&b.name.to_lowercase())
         .then_with(|| a.name.cmp(&b.name))
+}
+
+/// Lower case extension without the dot, empty when there is none.
+/// Folders have none, so they stay in name order.
+fn extension(entry: &Entry) -> String {
+    if entry.is_dir {
+        return String::new();
+    }
+    Path::new(&entry.name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -99,5 +163,42 @@ mod tests {
         assert!(entries[0].is_dir);
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sort_modes_order_files_and_keep_folders_first() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let entry = |name: &str, is_dir: bool, size: u64, age: u64| Entry {
+            name: name.into(),
+            path: PathBuf::from(name),
+            is_dir,
+            is_symlink: false,
+            hidden: false,
+            size,
+            modified: Some(UNIX_EPOCH + Duration::from_secs(age)),
+        };
+        let mut list = vec![
+            entry("b.txt", false, 10, 300),
+            entry("a.log", false, 500, 100),
+            entry("c", false, 50, 200),
+            entry("Zed", true, 0, 50),
+            entry("alpha", true, 0, 400),
+            entry("d.TXT", false, 10, 250),
+        ];
+        let mut order = |key, reverse| -> Vec<String> {
+            sort_entries(&mut list, Sort { key, reverse });
+            list.iter().map(|e| e.name.clone()).collect()
+        };
+
+        assert_eq!(order(SortKey::Name, false), ["alpha", "Zed", "a.log", "b.txt", "c", "d.TXT"]);
+        assert_eq!(order(SortKey::Name, true), ["Zed", "alpha", "d.TXT", "c", "b.txt", "a.log"]);
+        // No extension first, then log, then the two txt files by name.
+        assert_eq!(order(SortKey::Extension, false), ["alpha", "Zed", "c", "a.log", "b.txt", "d.TXT"]);
+        // Largest first, equal sizes by name.
+        assert_eq!(order(SortKey::Size, false), ["alpha", "Zed", "a.log", "c", "b.txt", "d.TXT"]);
+        // Newest first, folders included.
+        assert_eq!(order(SortKey::Modified, false), ["alpha", "Zed", "b.txt", "d.TXT", "c", "a.log"]);
+        assert_eq!(order(SortKey::Modified, true), ["Zed", "alpha", "a.log", "c", "d.TXT", "b.txt"]);
+        assert_eq!(SortKey::Modified.next(), SortKey::Name);
     }
 }

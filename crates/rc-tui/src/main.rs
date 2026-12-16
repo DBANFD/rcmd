@@ -19,7 +19,7 @@ use ratatui::widgets::{
 };
 use ratatui::{DefaultTerminal, Frame};
 use rc_core::ops::{self, Control};
-use rc_core::{drives, Entry, Pane};
+use rc_core::{drives, Entry, Pane, Sort, SortKey};
 
 fn main() -> io::Result<()> {
     let start = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -131,11 +131,20 @@ impl App {
         self.status.clear();
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let page = self.page.max(1) as isize;
         let pane = &mut self.panes[self.active];
         match key.code {
             KeyCode::F(1) if alt => self.open_drive_menu(0),
             KeyCode::F(2) if alt => self.open_drive_menu(1),
+            // Sort: Ctrl+F3 to Ctrl+F6 pick a mode (again to flip it), F9
+            // steps to the next mode and Shift+F9 flips the direction.
+            KeyCode::F(3) if ctrl => pane.sort_by(SortKey::Name),
+            KeyCode::F(4) if ctrl => pane.sort_by(SortKey::Extension),
+            KeyCode::F(5) if ctrl => pane.sort_by(SortKey::Modified),
+            KeyCode::F(6) if ctrl => pane.sort_by(SortKey::Size),
+            KeyCode::F(9) if shift => pane.reverse_sort(),
+            KeyCode::F(9) => pane.sort_by(pane.sort.key.next()),
             KeyCode::F(10) => self.quit = true,
             KeyCode::Char('q') if ctrl && !alt => self.quit = true,
             KeyCode::Tab => self.active = 1 - self.active,
@@ -459,10 +468,11 @@ fn draw_pane(frame: &mut Frame, area: Rect, pane: &Pane, active: bool) {
     } else {
         Style::new().fg(Color::DarkGray)
     };
+    let size = human_size(pane.shown_size());
     let count = if pane.filter().is_empty() {
-        format!(" {} items ", pane.total())
+        format!(" {} items, {size} ", pane.total())
     } else {
-        format!(" {} of {} items ", pane.entries.len(), pane.total())
+        format!(" {} of {} items, {size} ", pane.entries.len(), pane.total())
     };
     let mut block = Block::bordered()
         .border_style(border)
@@ -488,7 +498,7 @@ fn draw_pane(frame: &mut Frame, area: Rect, pane: &Pane, active: bool) {
 
     let rows = pane.entries.iter().map(|entry| entry_row(entry, pane.is_marked(entry)));
     let widths = [Constraint::Min(10), Constraint::Length(9), Constraint::Length(16)];
-    let header = Row::new(["Name", "Size", "Modified"]).style(Style::new().fg(Color::Yellow));
+    let header = Row::new(header_labels(pane.sort)).style(Style::new().fg(Color::Yellow));
     let highlight = if active {
         Style::new().bg(Color::Cyan).fg(Color::Black)
     } else {
@@ -504,6 +514,25 @@ fn draw_pane(frame: &mut Frame, area: Rect, pane: &Pane, active: bool) {
         state.select(Some(pane.selected));
     }
     frame.render_stateful_widget(table, area, &mut state);
+}
+
+/// Column titles, with an arrow on the column the pane is sorted by. The
+/// arrow points up when the smallest, oldest or first value is on top.
+fn header_labels(sort: Sort) -> [String; 3] {
+    // Size and date put the largest and newest on top unless reversed.
+    let top_is_lowest = match sort.key {
+        SortKey::Name | SortKey::Extension => !sort.reverse,
+        SortKey::Size | SortKey::Modified => sort.reverse,
+    };
+    let arrow = if top_is_lowest { "\u{25b2}" } else { "\u{25bc}" };
+    let mut labels = ["Name".to_string(), "Size".to_string(), "Modified".to_string()];
+    match sort.key {
+        SortKey::Name => labels[0] = format!("Name {arrow}"),
+        SortKey::Extension => labels[0] = format!("Name (by ext) {arrow}"),
+        SortKey::Size => labels[1] = format!("Size {arrow}"),
+        SortKey::Modified => labels[2] = format!("Modified {arrow}"),
+    }
+    labels
 }
 
 fn entry_row(entry: &Entry, marked: bool) -> Row<'static> {
@@ -580,6 +609,7 @@ fn key_bar() -> Paragraph<'static> {
         ("F6", "Move"),
         ("F7", "MkDir"),
         ("F8", "Delete"),
+        ("F9", "Sort"),
         ("F10", "Quit"),
     ];
     let mut spans = Vec::new();
@@ -654,6 +684,19 @@ mod tests {
         assert_eq!(typed_char(&key('a', KeyModifiers::CONTROL)), None);
         assert_eq!(typed_char(&key('h', KeyModifiers::ALT)), None);
         assert_eq!(typed_char(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), None);
+    }
+
+    #[test]
+    fn the_sorted_column_gets_an_arrow() {
+        use super::header_labels;
+        use rc_core::{Sort, SortKey};
+        let labels = |key, reverse| header_labels(Sort { key, reverse });
+        assert_eq!(labels(SortKey::Name, false), ["Name \u{25b2}", "Size", "Modified"]);
+        assert_eq!(labels(SortKey::Extension, true)[0], "Name (by ext) \u{25bc}");
+        // Largest first is a down arrow, smallest first an up arrow.
+        assert_eq!(labels(SortKey::Size, false)[1], "Size \u{25bc}");
+        assert_eq!(labels(SortKey::Size, true)[1], "Size \u{25b2}");
+        assert_eq!(labels(SortKey::Modified, false)[2], "Modified \u{25bc}");
     }
 
     #[test]
