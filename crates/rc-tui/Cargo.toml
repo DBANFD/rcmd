@@ -1,0 +1,15 @@
+[package]
+name = "rc-tui"
+description = "Rust Command terminal front end (dual pane, Norton Commander style)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rcmd"
+path = "src/main.rs"
+
+[dependencies]
+rc-core = { path = "../rc-core" }
+ratatui = "0.30"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

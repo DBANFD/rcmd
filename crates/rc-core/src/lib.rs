@@ -1,0 +1,13 @@
+//! Rust Command core.
+//!
+//! Everything in this crate is independent of the user interface, so the
+//! terminal front end (and a possible GUI later) share the same logic.
+
+mod drives;
+mod entry;
+pub mod ops;
+mod pane;
+
+pub use drives::drives;
+pub use entry::{read_dir, Entry};
+pub use pane::Pane;
