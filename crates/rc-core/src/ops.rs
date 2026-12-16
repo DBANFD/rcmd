@@ -199,6 +199,82 @@ fn each_into(
     Ok(())
 }
 
+/// Total size of the files under `dir`. Links to folders are not followed
+/// and folders that cannot be read count as empty. Stops early, with what
+/// it has so far, when `control` is cancelled.
+pub fn dir_size(dir: &Path, control: &Control) -> u64 {
+    let Ok(items) = fs::read_dir(dir) else { return 0 };
+    let mut total = 0;
+    for item in items.flatten() {
+        if control.is_cancelled() {
+            break;
+        }
+        let Ok(meta) = item.metadata() else { continue };
+        if meta.is_dir() {
+            if !is_link(&meta) {
+                total += dir_size(&item.path(), control);
+            }
+        } else if !meta.is_symlink() {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+/// SHA-256 of a file as lower case hex.
+pub fn sha256_file(path: &Path, control: &Control) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        control.begin(path)?;
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// True when two files have the same content, byte for byte.
+pub fn files_equal(a: &Path, b: &Path, control: &Control) -> io::Result<bool> {
+    use std::io::Read;
+
+    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let (mut left, mut right) = (fs::File::open(a)?, fs::File::open(b)?);
+    let mut one = vec![0u8; 256 * 1024];
+    let mut two = vec![0u8; 256 * 1024];
+    loop {
+        control.begin(a)?;
+        let read = read_full(&mut left, &mut one)?;
+        let other = read_full(&mut right, &mut two)?;
+        if read != other || one[..read] != two[..other] {
+            return Ok(false);
+        }
+        if read == 0 {
+            return Ok(true);
+        }
+    }
+
+    /// Fill the buffer unless the file ends first.
+    fn read_full(file: &mut fs::File, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match file.read(&mut buffer[filled..])? {
+                0 => break,
+                read => filled += read,
+            }
+        }
+        Ok(filled)
+    }
+}
+
 /// Create a folder called `name` in `parent`. Fails when it already exists.
 pub fn make_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
     let name = name.trim();
@@ -573,6 +649,31 @@ mod tests {
         fs::create_dir_all(root.join("src/sub/src")).unwrap();
         let inside = copy_to(&root.join("src/sub/src"), &root.join("src"), OnExist::Overwrite, &control);
         assert_eq!(inside.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sizes_hashes_and_comparison() {
+        let root = scratch("facts");
+        let control = Control::default();
+        assert_eq!(dir_size(&root.join("src"), &control), 3);
+        assert_eq!(dir_size(&root.join("nowhere"), &control), 0);
+
+        fs::write(root.join("abc.txt"), b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&root.join("abc.txt"), &control).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let big = vec![7u8; 600_000];
+        fs::write(root.join("one.bin"), &big).unwrap();
+        fs::write(root.join("two.bin"), &big).unwrap();
+        let mut changed = big.clone();
+        changed[599_999] = 8;
+        fs::write(root.join("three.bin"), &changed).unwrap();
+        assert!(files_equal(&root.join("one.bin"), &root.join("two.bin"), &control).unwrap());
+        assert!(!files_equal(&root.join("one.bin"), &root.join("three.bin"), &control).unwrap());
+        assert!(!files_equal(&root.join("one.bin"), &root.join("abc.txt"), &control).unwrap());
         fs::remove_dir_all(&root).unwrap();
     }
 

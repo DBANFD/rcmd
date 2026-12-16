@@ -5,6 +5,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
@@ -18,6 +20,7 @@ use ratatui::widgets::{
     Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
 };
 use ratatui::{DefaultTerminal, Frame};
+use rc_core::meta::{self, Facts, Stream, Trust, Zone};
 use rc_core::ops::{self, Control, OnExist};
 use rc_core::state::{self, PaneState, State};
 use rc_core::{drives, Entry, Pane, Sort, SortKey};
@@ -49,6 +52,12 @@ struct App {
     dialog: Dialog,
     /// A copy, move or delete running on a worker thread.
     job: Option<Job>,
+    /// Results from small background lookups arrive here.
+    bg_tx: Sender<Bg>,
+    bg_rx: Receiver<Bg>,
+    bg_pending: usize,
+    /// Folder sizes that were calculated on request, by full path.
+    dir_sizes: HashMap<PathBuf, u64>,
     bookmarks: Vec<PathBuf>,
     /// Where folders, sort and bookmarks are remembered. None when no
     /// place for it could be found.
@@ -67,7 +76,30 @@ enum Dialog {
     Conflict { transfer: Transfer, existing: usize },
     Viewer(Viewer),
     Bookmarks { selected: usize },
+    Properties(Box<Props>),
+    /// Which form of the path goes to the clipboard.
+    CopyPath { path: PathBuf },
     Help,
+}
+
+/// What a background lookup sends back.
+enum Bg {
+    DirSize { path: PathBuf, size: u64 },
+    Trust { path: PathBuf, trust: Result<Trust, String> },
+    Hash { path: PathBuf, hash: Result<String, String> },
+    Equal { names: String, result: Result<bool, String> },
+}
+
+/// Everything the properties panel shows about one file or folder.
+struct Props {
+    path: PathBuf,
+    facts: Facts,
+    zone: Option<Zone>,
+    streams: Vec<Stream>,
+    /// Owner and signature, filled in when the lookup returns.
+    trust: Option<Result<Trust, String>>,
+    hash: Option<Result<String, String>>,
+    hashing: bool,
 }
 
 /// A copy or move that is ready to run.
@@ -113,7 +145,12 @@ impl App {
                 .unwrap_or_else(|| cwd.clone());
             Pane::open(dir, remembered.sort, remembered.show_hidden)
         };
+        let (bg_tx, bg_rx) = mpsc::channel();
         Self {
+            bg_tx,
+            bg_rx,
+            bg_pending: 0,
+            dir_sizes: HashMap::new(),
             panes: [pane(0), pane(1)],
             active: saved.active.min(1),
             page: 10,
@@ -147,12 +184,13 @@ impl App {
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         while !self.quit {
             terminal.draw(|frame| self.draw(frame))?;
-            if self.job.is_some() {
-                // Keep redrawing the progress box while the worker runs.
+            if self.job.is_some() || self.bg_pending > 0 {
+                // Keep redrawing while a worker or a lookup is running.
                 if event::poll(Duration::from_millis(50))? {
                     self.read_event()?;
                 }
                 self.finish_job_if_done();
+                self.take_background_results();
             } else {
                 self.read_event()?;
             }
@@ -189,8 +227,165 @@ impl App {
                     self.dialog = Dialog::None;
                 }
             }
+            Dialog::Properties(_) => self.on_properties_key(key),
+            Dialog::CopyPath { .. } => self.on_copy_path_key(key),
             Dialog::Help => self.dialog = Dialog::None,
         }
+    }
+
+    /// Run `work` on its own thread; its result comes back through
+    /// `take_background_results`.
+    fn spawn_background(&mut self, work: impl FnOnce() -> Bg + Send + 'static) {
+        let tx = self.bg_tx.clone();
+        self.bg_pending += 1;
+        thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+    }
+
+    fn take_background_results(&mut self) {
+        while let Ok(result) = self.bg_rx.try_recv() {
+            self.bg_pending = self.bg_pending.saturating_sub(1);
+            match result {
+                Bg::DirSize { path, size } => {
+                    self.dir_sizes.insert(path, size);
+                }
+                Bg::Equal { names, result } => {
+                    self.status = match result {
+                        Ok(true) => format!("{names}: identical"),
+                        Ok(false) => format!("{names}: different"),
+                        Err(err) => format!("{names}: {err}"),
+                    };
+                }
+                // The panel may have been closed or moved on meanwhile.
+                Bg::Trust { path, trust } => {
+                    if let Dialog::Properties(props) = &mut self.dialog {
+                        if props.path == path {
+                            props.trust = Some(trust);
+                        }
+                    }
+                }
+                Bg::Hash { path, hash } => {
+                    if let Dialog::Properties(props) = &mut self.dialog {
+                        if props.path == path {
+                            props.hash = Some(hash);
+                            props.hashing = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// F2: facts about the entry under the cursor.
+    fn show_properties(&mut self) {
+        let Some(entry) = self.panes[self.active].selected_entry() else { return };
+        let path = entry.path.clone();
+        let facts = match meta::facts(&path) {
+            Ok(facts) => facts,
+            Err(err) => {
+                self.status = format!("{}: {err}", entry.name);
+                return;
+            }
+        };
+        self.dialog = Dialog::Properties(Box::new(Props {
+            zone: meta::zone(&path),
+            streams: meta::streams(&path),
+            facts,
+            trust: None,
+            hash: None,
+            hashing: false,
+            path: path.clone(),
+        }));
+        // Owner and signature take a moment, so they are looked up aside.
+        self.spawn_background(move || Bg::Trust {
+            trust: meta::trust(&path).map_err(|err| err.to_string()),
+            path,
+        });
+    }
+
+    fn on_properties_key(&mut self, key: KeyEvent) {
+        let Dialog::Properties(props) = &mut self.dialog else { return };
+        match key.code {
+            KeyCode::Char('h') if !props.facts.is_dir && !props.hashing => {
+                props.hashing = true;
+                props.hash = None;
+                let path = props.path.clone();
+                self.spawn_background(move || Bg::Hash {
+                    hash: ops::sha256_file(&path, &Control::default()).map_err(|err| err.to_string()),
+                    path,
+                });
+            }
+            KeyCode::Char('c') => {
+                if let Some(Ok(hash)) = &props.hash {
+                    let hash = hash.clone();
+                    self.copy_text(&hash, "SHA-256");
+                }
+            }
+            KeyCode::Char(_) => {}
+            _ => self.dialog = Dialog::None,
+        }
+    }
+
+    fn on_copy_path_key(&mut self, key: KeyEvent) {
+        let Dialog::CopyPath { path } = &self.dialog else { return };
+        let full = path.display().to_string();
+        let text = match key.code {
+            KeyCode::Char('p') | KeyCode::Enter => full,
+            KeyCode::Char('q') => format!("\"{full}\""),
+            KeyCode::Char('n') => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or(full),
+            KeyCode::Char('f') => path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or(full),
+            KeyCode::Esc => {
+                self.dialog = Dialog::None;
+                return;
+            }
+            _ => return,
+        };
+        self.dialog = Dialog::None;
+        self.copy_text(&text, &text.clone());
+    }
+
+    /// Put `text` on the clipboard and say so in the status line.
+    fn copy_text(&mut self, text: &str, what: &str) {
+        self.status = match rc_core::clipboard::set_text(text) {
+            Ok(()) => format!("Copied to the clipboard: {what}"),
+            Err(err) => format!("Could not copy to the clipboard: {err}"),
+        };
+    }
+
+    /// Alt+C: are the files under the two cursors the same?
+    fn compare_selected(&mut self) {
+        let file = |pane: &Pane| pane.selected_entry().filter(|e| !e.is_dir).map(|e| e.path.clone());
+        let (Some(a), Some(b)) = (file(&self.panes[0]), file(&self.panes[1])) else {
+            self.status = "Put the cursor on a file in each pane to compare them.".into();
+            return;
+        };
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let names = format!("{} and {}", name(&a), name(&b));
+        self.status = format!("Comparing {names}...");
+        self.spawn_background(move || Bg::Equal {
+            result: ops::files_equal(&a, &b, &Control::default()).map_err(|err| err.to_string()),
+            names,
+        });
+    }
+
+    /// Work out the size of the folder under the cursor, in the background.
+    fn measure_selected_folder(&mut self) {
+        let Some(entry) = self.panes[self.active].selected_entry() else { return };
+        if !entry.is_dir {
+            return;
+        }
+        let path = entry.path.clone();
+        self.spawn_background(move || Bg::DirSize {
+            size: ops::dir_size(&path, &Control::default()),
+            path,
+        });
     }
 
     fn on_pane_key(&mut self, key: KeyEvent) {
@@ -204,6 +399,13 @@ impl App {
             KeyCode::F(1) if alt => self.open_drive_menu(0),
             KeyCode::F(2) if alt => self.open_drive_menu(1),
             KeyCode::F(1) => self.dialog = Dialog::Help,
+            KeyCode::F(2) => self.show_properties(),
+            KeyCode::Char('c') if alt && !ctrl => self.compare_selected(),
+            KeyCode::Char('p') if ctrl && !alt => {
+                if let Some(entry) = pane.selected_entry() {
+                    self.dialog = Dialog::CopyPath { path: entry.path.clone() };
+                }
+            }
             KeyCode::F(3) if !ctrl => self.view_selected(),
             KeyCode::Left if alt => {
                 pane.back();
@@ -260,7 +462,10 @@ impl App {
             }
             _ => match typed_char(&key) {
                 // Space marks, like Insert, unless a filter is being typed.
+                // On a folder it also works out the folder's size.
                 Some(' ') if pane.filter().is_empty() => {
+                    self.measure_selected_folder();
+                    let pane = &mut self.panes[self.active];
                     pane.toggle_mark();
                     pane.move_by(1);
                 }
@@ -564,8 +769,8 @@ impl App {
         // Two border rows and one header row are not list rows.
         self.page = main.height.saturating_sub(3) as usize;
 
-        draw_pane(frame, left, &self.panes[0], self.active == 0);
-        draw_pane(frame, right, &self.panes[1], self.active == 1);
+        draw_pane(frame, left, &self.panes[0], self.active == 0, &self.dir_sizes);
+        draw_pane(frame, right, &self.panes[1], self.active == 1, &self.dir_sizes);
 
         let status_text = if self.status.is_empty() {
             self.panes[self.active]
@@ -596,6 +801,16 @@ impl App {
             Dialog::None => {}
             Dialog::Viewer(viewer) => viewer.draw(frame, whole),
             Dialog::Help => draw_box(frame, main, "Keys (any key closes)", HELP),
+            Dialog::Properties(props) => {
+                draw_box(frame, main, "Properties", &properties_text(props));
+            }
+            Dialog::CopyPath { path } => {
+                let text = format!(
+                    "{}\n\np  full path\nq  full path in quotes\nn  name only\nf  folder\nEsc  cancel",
+                    path.display()
+                );
+                draw_box(frame, main, "Copy to the clipboard", &text);
+            }
             Dialog::Conflict { transfer, existing } => {
                 let what = match transfer.sources.len() {
                     1 => format!("{} already exists.", transfer.target.display()),
@@ -630,7 +845,13 @@ impl App {
     }
 }
 
-fn draw_pane(frame: &mut Frame, area: Rect, pane: &Pane, active: bool) {
+fn draw_pane(
+    frame: &mut Frame,
+    area: Rect,
+    pane: &Pane,
+    active: bool,
+    dir_sizes: &HashMap<PathBuf, u64>,
+) {
     let border = if active {
         Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
     } else {
@@ -664,7 +885,10 @@ fn draw_pane(frame: &mut Frame, area: Rect, pane: &Pane, active: bool) {
         block = block.title_bottom(Line::from(notes));
     }
 
-    let rows = pane.entries.iter().map(|entry| entry_row(entry, pane.is_marked(entry)));
+    let rows = pane
+        .entries
+        .iter()
+        .map(|entry| entry_row(entry, pane.is_marked(entry), dir_sizes.get(&entry.path).copied()));
     let widths = [Constraint::Min(10), Constraint::Length(9), Constraint::Length(16)];
     let header = Row::new(header_labels(pane.sort)).style(Style::new().fg(Color::Yellow));
     let highlight = if active {
@@ -703,7 +927,7 @@ fn header_labels(sort: Sort) -> [String; 3] {
     labels
 }
 
-fn entry_row(entry: &Entry, marked: bool) -> Row<'static> {
+fn entry_row(entry: &Entry, marked: bool, dir_size: Option<u64>) -> Row<'static> {
     let (name, style) = if entry.is_dir {
         (format!("{}/", entry.name), Style::new().fg(Color::White).add_modifier(Modifier::BOLD))
     } else {
@@ -716,7 +940,11 @@ fn entry_row(entry: &Entry, marked: bool) -> Row<'static> {
     } else {
         style
     };
-    let size = if entry.is_dir { "<DIR>".to_string() } else { human_size(entry.size) };
+    let size = match (entry.is_dir, dir_size) {
+        (true, Some(size)) => human_size(size),
+        (true, None) => "<DIR>".to_string(),
+        (false, _) => human_size(entry.size),
+    };
     Row::new([
         Cell::from(name),
         Cell::from(Line::from(size).right_aligned()),
@@ -746,12 +974,96 @@ fn draw_drive_menu(frame: &mut Frame, pane_area: Rect, menu: &DriveMenu) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// The lines of the properties panel.
+fn properties_text(props: &Props) -> String {
+    let time = |t: Option<SystemTime>| t.map(format_time).unwrap_or_else(|| "unknown".into());
+    let facts = &props.facts;
+    let mut lines = vec![
+        props.path.display().to_string(),
+        String::new(),
+        format!("Type        {}", if facts.is_dir { "folder" } else { "file" }),
+    ];
+    if !facts.is_dir {
+        lines.push(format!("Size        {} ({} bytes)", human_size(facts.size), facts.size));
+    }
+    lines.push(format!("Modified    {}", time(facts.modified)));
+    lines.push(format!("Created     {}", time(facts.created)));
+    lines.push(format!("Accessed    {}", time(facts.accessed)));
+    lines.push(format!("Attributes  {}", facts.attributes));
+
+    match &props.trust {
+        None => lines.push("Owner       looking up...".into()),
+        Some(Err(err)) => lines.push(format!("Owner       not available ({err})")),
+        Some(Ok(trust)) => {
+            lines.push(format!("Owner       {}", or_unknown(&trust.owner)));
+            if !facts.is_dir {
+                let signer = if trust.signer.is_empty() {
+                    String::new()
+                } else {
+                    format!(", signed by {}", trust.signer)
+                };
+                lines.push(format!("Signature   {}{signer}", or_unknown(&trust.signature)));
+            }
+        }
+    }
+
+    lines.push(String::new());
+    match &props.zone {
+        Some(zone) => {
+            lines.push(format!("Downloaded  yes, zone {} ({})", zone.id, zone.name()));
+            if let Some(host) = &zone.host {
+                lines.push(format!("  from      {host}"));
+            }
+            if let Some(referrer) = &zone.referrer {
+                lines.push(format!("  via       {referrer}"));
+            }
+        }
+        None => lines.push("Downloaded  no Mark of the Web".into()),
+    }
+    if props.streams.is_empty() {
+        lines.push("Streams     none".into());
+    } else {
+        lines.push(format!("Streams     {}", props.streams.len()));
+        for stream in &props.streams {
+            lines.push(format!("  {} ({} bytes)", stream.name, stream.size));
+        }
+    }
+
+    if !facts.is_dir {
+        lines.push(String::new());
+        lines.push(match (&props.hash, props.hashing) {
+            (_, true) => "SHA-256     working...".into(),
+            (Some(Ok(hash)), _) => format!("SHA-256     {hash}"),
+            (Some(Err(err)), _) => format!("SHA-256     failed: {err}"),
+            (None, _) => "SHA-256     press h to calculate".into(),
+        });
+    }
+    lines.push(String::new());
+    lines.push(if matches!(props.hash, Some(Ok(_))) {
+        "c copies the hash, Esc closes".into()
+    } else {
+        "Esc closes".into()
+    });
+    lines.join("\n")
+}
+
+fn or_unknown(text: &str) -> &str {
+    if text.is_empty() {
+        "unknown"
+    } else {
+        text
+    }
+}
+
 const HELP: &str = "\
 Tab           switch pane          Enter      open folder or file
 Backspace     parent folder        Alt+Left   back, Alt+Right forward
 typing        filter by name       Esc        clear filter, then marks
 Insert/Space  mark and step down   Ctrl+A     mark all shown
+F2            properties, hash     Ctrl+P     copy path
 F3            view file            F4 in the viewer: text or hex
+Alt+C         compare the two files under the cursors
+Space on a folder also works out its size
 F5            copy                 F6         move or rename
 F7            new folder           F8/Delete  recycle bin
 F9            next sort mode       Shift+F9   reverse sort
@@ -811,6 +1123,7 @@ fn draw_box(frame: &mut Frame, within: Rect, title: &str, text: &str) {
 fn key_bar() -> Paragraph<'static> {
     let keys = [
         ("F1", "Help"),
+        ("F2", "Info"),
         ("F3", "View"),
         ("F5", "Copy"),
         ("F6", "Move"),
@@ -904,6 +1217,46 @@ mod tests {
         assert_eq!(labels(SortKey::Size, false)[1], "Size \u{25bc}");
         assert_eq!(labels(SortKey::Size, true)[1], "Size \u{25b2}");
         assert_eq!(labels(SortKey::Modified, false)[2], "Modified \u{25bc}");
+    }
+
+    #[test]
+    fn properties_show_the_download_mark_and_streams() {
+        use super::{properties_text, Props};
+        use rc_core::meta::{Facts, Stream, Trust, Zone};
+        let mut props = Props {
+            path: "C:/Downloads/tool.exe".into(),
+            facts: Facts {
+                is_dir: false,
+                size: 2048,
+                created: None,
+                modified: None,
+                accessed: None,
+                attributes: "archive".into(),
+            },
+            zone: Some(Zone { id: 3, referrer: None, host: Some("https://example.com/tool.exe".into()) }),
+            streams: vec![Stream { name: "Zone.Identifier".into(), size: 60 }],
+            trust: None,
+            hash: None,
+            hashing: false,
+        };
+        let text = properties_text(&props);
+        assert!(text.contains("Size        2.0 K (2048 bytes)"));
+        assert!(text.contains("Owner       looking up..."));
+        assert!(text.contains("Downloaded  yes, zone 3 (internet)"));
+        assert!(text.contains("  from      https://example.com/tool.exe"));
+        assert!(text.contains("  Zone.Identifier (60 bytes)"));
+        assert!(text.contains("press h to calculate"));
+
+        props.trust = Some(Ok(Trust {
+            owner: "PC\\user".into(),
+            signature: "Valid".into(),
+            signer: "Example Corp".into(),
+        }));
+        props.hash = Some(Ok("abc123".into()));
+        let text = properties_text(&props);
+        assert!(text.contains("Signature   Valid, signed by Example Corp"));
+        assert!(text.contains("SHA-256     abc123"));
+        assert!(text.contains("c copies the hash"));
     }
 
     #[test]

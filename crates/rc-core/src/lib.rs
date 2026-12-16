@@ -5,6 +5,8 @@
 
 mod drives;
 mod entry;
+pub mod clipboard;
+pub mod meta;
 pub mod ops;
 mod pane;
 pub mod state;

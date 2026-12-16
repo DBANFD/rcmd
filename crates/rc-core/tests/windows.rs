@@ -173,3 +173,94 @@ fn move_between_two_drives_copies_then_removes_the_source() {
     fs::remove_dir_all(&dest).unwrap();
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn mark_of_the_web_and_streams_are_read() {
+    use rc_core::meta;
+
+    let root = scratch("streams");
+    let file = root.join("download.txt");
+    fs::write(&file, b"content").unwrap();
+    assert_eq!(meta::zone(&file), None);
+    assert!(meta::streams(&file).is_empty());
+
+    // Write the stream a browser would add, and one more of our own.
+    let stream = |name: &str| {
+        let mut path = file.clone().into_os_string();
+        path.push(format!(":{name}"));
+        PathBuf::from(path)
+    };
+    fs::write(
+        stream("Zone.Identifier"),
+        "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.com/download.txt\r\n",
+    )
+    .unwrap();
+    fs::write(stream("hidden.note"), b"12345").unwrap();
+
+    let zone = meta::zone(&file).expect("the zone stream was just written");
+    assert_eq!(zone.id, 3);
+    assert_eq!(zone.host.as_deref(), Some("https://example.com/download.txt"));
+    assert_eq!(zone.referrer, None);
+
+    let mut streams = meta::streams(&file);
+    streams.sort_by(|a, b| a.name.cmp(&b.name));
+    println!("streams: {streams:?}");
+    let names: Vec<&str> = streams.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Zone.Identifier", "hidden.note"]);
+    assert_eq!(streams[1].size, 5);
+
+    // The normal content and size are not affected by the streams.
+    assert_eq!(fs::read(&file).unwrap(), b"content");
+    let facts = meta::facts(&file).unwrap();
+    assert_eq!(facts.size, 7);
+    println!("attributes: {}", facts.attributes);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn owner_and_signature_come_back_from_windows() {
+    use rc_core::meta;
+
+    // A file we just made: it has an owner and no signature.
+    let root = scratch("trust");
+    let file = root.join("plain.txt");
+    fs::write(&file, b"x").unwrap();
+    let plain = meta::trust(&file).unwrap();
+    println!("plain file: {plain:?}");
+    assert!(!plain.owner.is_empty());
+    assert_eq!(plain.signature, "NotSigned");
+    assert!(plain.signer.is_empty());
+
+    // A folder has an owner; the signature does not apply.
+    let folder = meta::trust(&root).unwrap();
+    println!("folder: {folder:?}");
+    assert!(!folder.owner.is_empty());
+    assert!(folder.signature.is_empty());
+
+    // A Windows system program is signed by Microsoft.
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap();
+    let signed = meta::trust(&system.join("System32").join("notepad.exe")).unwrap();
+    println!("notepad.exe: {signed:?}");
+    assert_eq!(signed.signature, "Valid");
+    assert!(signed.signer.contains("Microsoft"), "{signed:?}");
+
+    // A name with quotes and a dollar sign is data, not a command.
+    let odd = root.join("it's $(Get-Date) `odd`.txt");
+    fs::write(&odd, b"x").unwrap();
+    let tricky = meta::trust(&odd).unwrap();
+    println!("odd name: {tricky:?}");
+    assert_eq!(tricky.signature, "NotSigned");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn clipboard_text_round_trips() {
+    use rc_core::clipboard;
+
+    let text = "C:\\Projects\\General\\Rust Command \u{e5}\u{e4}\u{f6}";
+    match clipboard::set_text(text) {
+        Ok(()) => assert_eq!(clipboard::get_text().unwrap(), text),
+        // A machine without a desktop session may have no clipboard.
+        Err(err) => println!("SKIPPED clipboard: {err}"),
+    }
+}
