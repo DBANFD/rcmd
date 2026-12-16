@@ -148,7 +148,7 @@ pub fn streams(path: &Path) -> Vec<Stream> {
             let raw = String::from_utf16_lossy(&data.cStreamName[..len]);
             // Names look like ":Zone.Identifier:$DATA"; "::$DATA" is the
             // normal content of the file.
-            let name = raw.trim_start_matches(':').trim_end_matches(":$DATA");
+            let name = stream_name(&raw);
             if !name.is_empty() {
                 found.push(Stream { name: name.to_string(), size: data.StreamSize.max(0) as u64 });
             }
@@ -159,6 +159,14 @@ pub fn streams(path: &Path) -> Vec<Stream> {
         FindClose(handle);
     }
     found
+}
+
+/// Turn the name Windows reports, like `:Zone.Identifier:$DATA`, into the
+/// plain stream name. The normal content, `::$DATA`, gives an empty name.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn stream_name(raw: &str) -> &str {
+    let raw = raw.strip_suffix(":$DATA").unwrap_or(raw);
+    raw.strip_prefix(':').unwrap_or(raw)
 }
 
 #[cfg(not(windows))]
@@ -198,6 +206,10 @@ pub fn trust(path: &Path) -> io::Result<Trust> {
     let output = Command::new(exe)
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .env("RCMD_PATH", path)
+        // When rcmd is started from PowerShell 7 this variable points at
+        // its modules, which Windows PowerShell cannot load. Without it
+        // Windows PowerShell falls back to its own.
+        .env_remove("PSModulePath")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
@@ -233,6 +245,13 @@ mod tests {
         assert_eq!((bare.id, bare.referrer, bare.host), (1, None, None));
         assert_eq!(parse_zone("nothing useful"), None);
         assert_eq!(parse_zone("ZoneId=abc"), None);
+    }
+
+    #[test]
+    fn stream_names_are_cleaned() {
+        assert_eq!(stream_name("::$DATA"), "");
+        assert_eq!(stream_name(":Zone.Identifier:$DATA"), "Zone.Identifier");
+        assert_eq!(stream_name(":hidden.note:$DATA"), "hidden.note");
     }
 
     #[test]
