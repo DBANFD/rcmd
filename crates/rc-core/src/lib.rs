@@ -7,6 +7,8 @@ mod drives;
 mod entry;
 pub mod ops;
 mod pane;
+pub mod state;
+pub mod view;
 
 pub use drives::drives;
 pub use entry::{read_dir, sort_entries, Entry, Sort, SortKey};

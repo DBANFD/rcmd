@@ -18,15 +18,24 @@ use ratatui::widgets::{
     Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
 };
 use ratatui::{DefaultTerminal, Frame};
-use rc_core::ops::{self, Control};
+use rc_core::ops::{self, Control, OnExist};
+use rc_core::state::{self, PaneState, State};
 use rc_core::{drives, Entry, Pane, Sort, SortKey};
 
+mod viewer;
+
+use viewer::Viewer;
+
 fn main() -> io::Result<()> {
-    let start = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut app = App::new(start);
+    let state_path = state::default_path();
+    let saved = state_path.as_deref().map(State::load).unwrap_or_default();
+    // Folders given on the command line win over the remembered ones.
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let mut app = App::new(saved, &args, state_path);
     let mut terminal = ratatui::init();
     let result = app.run(&mut terminal);
     ratatui::restore();
+    app.save_state();
     result
 }
 
@@ -40,6 +49,10 @@ struct App {
     dialog: Dialog,
     /// A copy, move or delete running on a worker thread.
     job: Option<Job>,
+    bookmarks: Vec<PathBuf>,
+    /// Where folders, sort and bookmarks are remembered. None when no
+    /// place for it could be found.
+    state_path: Option<PathBuf>,
     quit: bool,
 }
 
@@ -50,6 +63,19 @@ enum Dialog {
     Input { title: String, value: String, action: InputAction },
     /// Enter deletes `paths`, Esc backs out.
     ConfirmDelete { paths: Vec<PathBuf> },
+    /// Something is in the way of a copy or move: overwrite, skip, keep both?
+    Conflict { transfer: Transfer, existing: usize },
+    Viewer(Viewer),
+    Bookmarks { selected: usize },
+    Help,
+}
+
+/// A copy or move that is ready to run.
+struct Transfer {
+    sources: Vec<PathBuf>,
+    /// For one source the final path, for several the folder they go into.
+    target: PathBuf,
+    moving: bool,
 }
 
 enum InputAction {
@@ -74,15 +100,47 @@ struct Job {
 }
 
 impl App {
-    fn new(start: PathBuf) -> Self {
+    fn new(saved: State, args: &[PathBuf], state_path: Option<PathBuf>) -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let pane = |index: usize| {
+            let remembered: &PaneState = &saved.panes[index];
+            let dir = args
+                .get(index)
+                .or(remembered.dir.as_ref())
+                .filter(|dir| dir.is_dir())
+                // A relative folder from the command line is made absolute.
+                .map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.clone()))
+                .unwrap_or_else(|| cwd.clone());
+            Pane::open(dir, remembered.sort, remembered.show_hidden)
+        };
         Self {
-            panes: [Pane::new(start.clone()), Pane::new(start)],
-            active: 0,
+            panes: [pane(0), pane(1)],
+            active: saved.active.min(1),
             page: 10,
             status: String::new(),
             dialog: Dialog::None,
             job: None,
+            bookmarks: saved.bookmarks,
+            state_path,
             quit: false,
+        }
+    }
+
+    /// Write folders, sort, hidden setting and bookmarks to the state file.
+    fn save_state(&mut self) {
+        let Some(path) = &self.state_path else { return };
+        let pane = |pane: &Pane| PaneState {
+            dir: Some(pane.cwd.clone()),
+            sort: pane.sort,
+            show_hidden: pane.show_hidden,
+        };
+        let state = State {
+            panes: [pane(&self.panes[0]), pane(&self.panes[1])],
+            active: self.active,
+            bookmarks: self.bookmarks.clone(),
+        };
+        if let Err(err) = state.save(path) {
+            self.status = format!("Could not save settings to {}: {err}", path.display());
         }
     }
 
@@ -124,6 +182,14 @@ impl App {
             Dialog::Drive(_) => self.on_drive_menu_key(key),
             Dialog::Input { .. } => self.on_input_key(key),
             Dialog::ConfirmDelete { .. } => self.on_confirm_key(key),
+            Dialog::Conflict { .. } => self.on_conflict_key(key),
+            Dialog::Bookmarks { .. } => self.on_bookmark_key(key),
+            Dialog::Viewer(ref mut viewer) => {
+                if viewer.on_key(key) {
+                    self.dialog = Dialog::None;
+                }
+            }
+            Dialog::Help => self.dialog = Dialog::None,
         }
     }
 
@@ -137,6 +203,15 @@ impl App {
         match key.code {
             KeyCode::F(1) if alt => self.open_drive_menu(0),
             KeyCode::F(2) if alt => self.open_drive_menu(1),
+            KeyCode::F(1) => self.dialog = Dialog::Help,
+            KeyCode::F(3) if !ctrl => self.view_selected(),
+            KeyCode::Left if alt => {
+                pane.back();
+            }
+            KeyCode::Right if alt => {
+                pane.forward();
+            }
+            KeyCode::Char('d') if ctrl && !alt => self.dialog = Dialog::Bookmarks { selected: 0 },
             // Sort: Ctrl+F3 to Ctrl+F6 pick a mode (again to flip it), F9
             // steps to the next mode and Shift+F9 flips the direction.
             KeyCode::F(3) if ctrl => pane.sort_by(SortKey::Name),
@@ -212,6 +287,51 @@ impl App {
         };
     }
 
+    /// F3: show the file under the cursor in the viewer.
+    fn view_selected(&mut self) {
+        let Some(entry) = self.panes[self.active].selected_entry() else { return };
+        if entry.is_dir {
+            self.status = "F3 shows files. Enter opens a folder.".into();
+            return;
+        }
+        match Viewer::open(&entry.path) {
+            Ok(viewer) => self.dialog = Dialog::Viewer(viewer),
+            Err(err) => self.status = format!("Could not read {}: {err}", entry.name),
+        }
+    }
+
+    fn on_bookmark_key(&mut self, key: KeyEvent) {
+        let Dialog::Bookmarks { selected } = &mut self.dialog else { return };
+        let last = self.bookmarks.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => self.dialog = Dialog::None,
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => *selected = (*selected + 1).min(last),
+            KeyCode::Enter => {
+                if let Some(dir) = self.bookmarks.get(*selected).cloned() {
+                    self.dialog = Dialog::None;
+                    let pane = &mut self.panes[self.active];
+                    pane.change_dir(dir);
+                    self.status = pane.error.take().unwrap_or_default();
+                }
+            }
+            KeyCode::Insert | KeyCode::Char('a') => {
+                let here = self.panes[self.active].cwd.clone();
+                if !self.bookmarks.contains(&here) {
+                    self.bookmarks.push(here);
+                    *selected = self.bookmarks.len() - 1;
+                    self.save_state();
+                }
+            }
+            KeyCode::Delete | KeyCode::Char('d') if *selected < self.bookmarks.len() => {
+                self.bookmarks.remove(*selected);
+                *selected = selected.saturating_sub(1);
+                self.save_state();
+            }
+            _ => {}
+        }
+    }
+
     /// F5 and F6: ask where to, with the other pane's folder filled in.
     fn ask_copy_or_move(&mut self, moving: bool) {
         let sources = self.panes[self.active].targets();
@@ -279,33 +399,58 @@ impl App {
         }
     }
 
-    /// Start a copy or move on the worker thread. One item may be given a
-    /// new name; several items always go into an existing folder.
+    /// Work out where a copy or move goes. One item may be given a new
+    /// name; several items always go into an existing folder. When
+    /// something is in the way, ask first.
     fn start_transfer(&mut self, sources: Vec<PathBuf>, typed: &str, base: &Path, moving: bool) {
-        let verb = if moving { "Move" } else { "Copy" };
-        if let [src] = sources.as_slice() {
-            let src = src.clone();
-            let target = ops::resolve_target(&src, typed, base);
-            let label = format!("{verb} to {}", target.display());
-            self.start_job(label, true, move |control| {
-                if moving {
-                    ops::move_to(&src, &target, control)
-                } else {
-                    ops::copy_to(&src, &target, control)
-                }
-            });
+        let (target, existing) = if let [src] = sources.as_slice() {
+            let target = ops::resolve_target(src, typed, base);
+            let existing = usize::from(std::fs::symlink_metadata(&target).is_ok());
+            (target, existing)
         } else {
             let typed = Path::new(typed.trim());
             let dest = if typed.is_absolute() { typed.to_path_buf() } else { base.join(typed) };
-            let label = format!("{verb} {} items to {}", sources.len(), dest.display());
-            self.start_job(label, true, move |control| {
-                if moving {
-                    ops::move_many(&sources, &dest, control)
-                } else {
-                    ops::copy_many(&sources, &dest, control)
-                }
-            });
+            let existing = ops::existing_targets(&sources, &dest);
+            (dest, existing)
+        };
+        let transfer = Transfer { sources, target, moving };
+        if existing > 0 {
+            self.dialog = Dialog::Conflict { transfer, existing };
+        } else {
+            self.run_transfer(transfer, OnExist::Fail);
         }
+    }
+
+    fn on_conflict_key(&mut self, key: KeyEvent) {
+        let on_exist = match key.code {
+            KeyCode::Char('o') => OnExist::Overwrite,
+            KeyCode::Char('s') => OnExist::Skip,
+            KeyCode::Char('k') => OnExist::KeepBoth,
+            KeyCode::Esc | KeyCode::Char('c') => {
+                self.dialog = Dialog::None;
+                return;
+            }
+            _ => return,
+        };
+        if let Dialog::Conflict { transfer, .. } = std::mem::replace(&mut self.dialog, Dialog::None) {
+            self.run_transfer(transfer, on_exist);
+        }
+    }
+
+    /// Start the copy or move on the worker thread.
+    fn run_transfer(&mut self, transfer: Transfer, on_exist: OnExist) {
+        let Transfer { sources, target, moving } = transfer;
+        let verb = if moving { "Move" } else { "Copy" };
+        let label = match sources.len() {
+            1 => format!("{verb} to {}", target.display()),
+            count => format!("{verb} {count} items to {}", target.display()),
+        };
+        self.start_job(label, true, move |control| match (sources.as_slice(), moving) {
+            ([src], false) => ops::copy_to(src, &target, on_exist, control),
+            ([src], true) => ops::move_to(src, &target, on_exist, control),
+            (many, false) => ops::copy_many(many, &target, on_exist, control),
+            (many, true) => ops::move_many(many, &target, on_exist, control),
+        });
         self.panes[self.active].clear_marks();
     }
 
@@ -344,9 +489,13 @@ impl App {
         }
         let Some(job) = self.job.take() else { return };
         let skipped = job.control.skipped();
+        let kept = job.control.kept();
         self.status = match job.handle.join() {
             Ok(Ok(())) if skipped > 0 => {
                 format!("{}: done, {skipped} links to folders were skipped", job.label)
+            }
+            Ok(Ok(())) if kept > 0 => {
+                format!("{}: done, {kept} existing left alone", job.label)
             }
             Ok(Ok(())) => format!("{}: done", job.label),
             Ok(Err(err)) => format!("{}: {err}", job.label),
@@ -442,8 +591,27 @@ impl App {
             draw_box(frame, main, &job.label, &text);
             return;
         }
-        match &self.dialog {
+        let whole = frame.area();
+        match &mut self.dialog {
             Dialog::None => {}
+            Dialog::Viewer(viewer) => viewer.draw(frame, whole),
+            Dialog::Help => draw_box(frame, main, "Keys (any key closes)", HELP),
+            Dialog::Conflict { transfer, existing } => {
+                let what = match transfer.sources.len() {
+                    1 => format!("{} already exists.", transfer.target.display()),
+                    count => format!(
+                        "{existing} of {count} items already exist in {}.",
+                        transfer.target.display()
+                    ),
+                };
+                let text = format!(
+                    "{what}\n\no  Overwrite (folders are merged)\ns  Skip the existing\nk  Keep both, new name\nEsc  Cancel"
+                );
+                draw_box(frame, main, "Already there", &text);
+            }
+            Dialog::Bookmarks { selected } => {
+                draw_bookmarks(frame, main, &self.bookmarks, *selected);
+            }
             Dialog::Drive(menu) => {
                 draw_drive_menu(frame, if menu.pane == 0 { left } else { right }, menu);
             }
@@ -578,9 +746,51 @@ fn draw_drive_menu(frame: &mut Frame, pane_area: Rect, menu: &DriveMenu) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+const HELP: &str = "\
+Tab           switch pane          Enter      open folder or file
+Backspace     parent folder        Alt+Left   back, Alt+Right forward
+typing        filter by name       Esc        clear filter, then marks
+Insert/Space  mark and step down   Ctrl+A     mark all shown
+F3            view file            F4 in the viewer: text or hex
+F5            copy                 F6         move or rename
+F7            new folder           F8/Delete  recycle bin
+F9            next sort mode       Shift+F9   reverse sort
+Ctrl+F3..F6   sort by name, extension, date, size
+Ctrl+D        bookmarks            Alt+F1/F2  drive for left/right pane
+Alt+H         hidden files         Ctrl+R     reload
+F10/Ctrl+Q    quit";
+
+fn draw_bookmarks(frame: &mut Frame, within: Rect, bookmarks: &[PathBuf], selected: usize) {
+    let width = 70.min(within.width);
+    let height = (bookmarks.len().max(1) as u16 + 2).min(within.height);
+    let area = Rect {
+        x: within.x + (within.width - width) / 2,
+        y: within.y + (within.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::bordered()
+        .border_style(Style::new().fg(Color::Yellow))
+        .title(" Bookmarks ")
+        .title_bottom(" Enter go  a add this folder  d remove  Esc close ");
+    frame.render_widget(Clear, area);
+    if bookmarks.is_empty() {
+        frame.render_widget(Paragraph::new("None yet. Press a to add this folder.").block(block), area);
+        return;
+    }
+    let items = bookmarks.iter().map(|b| ListItem::new(b.display().to_string()));
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::new().bg(Color::Cyan).fg(Color::Black));
+    let mut state = ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 /// A centred box with a title and a few lines of text.
 fn draw_box(frame: &mut Frame, within: Rect, title: &str, text: &str) {
-    let width = 70.min(within.width);
+    // Wide enough for the longest line, within what the screen allows.
+    let longest = text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+    let width = (longest as u16 + 4).clamp(40.min(within.width), within.width);
     let height = (text.lines().count() as u16 + 3).min(within.height);
     let area = Rect {
         x: within.x + (within.width - width) / 2,
@@ -600,11 +810,8 @@ fn draw_box(frame: &mut Frame, within: Rect, title: &str, text: &str) {
 
 fn key_bar() -> Paragraph<'static> {
     let keys = [
-        ("Tab", "Switch"),
-        ("Ins", "Mark"),
-        ("type", "Filter"),
-        ("Alt+H", "Hidden"),
-        ("Alt+F1/F2", "Drive"),
+        ("F1", "Help"),
+        ("F3", "View"),
         ("F5", "Copy"),
         ("F6", "Move"),
         ("F7", "MkDir"),

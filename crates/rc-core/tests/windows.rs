@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rc_core::ops::{self, Control};
+use rc_core::ops::{self, Control, OnExist};
 use rc_core::{drives, read_dir};
 
 fn scratch(name: &str) -> PathBuf {
@@ -123,7 +123,7 @@ fn copy_skips_a_junction_and_does_not_loop() {
     assert!(status.success());
 
     let control = Control::default();
-    ops::copy_to(&src, &root.join("copy"), &control).unwrap();
+    ops::copy_to(&src, &root.join("copy"), OnExist::Fail, &control).unwrap();
     assert!(root.join("copy/real.txt").exists());
     assert!(!root.join("copy/loop").exists());
     assert_eq!(control.files_done(), 1);
@@ -158,7 +158,7 @@ fn move_between_two_drives_copies_then_removes_the_source() {
     fs::write(src.join("sub/b.txt"), b"bb").unwrap();
 
     let control = Control::default();
-    ops::move_to(&src, &dest.join("tree"), &control).unwrap();
+    ops::move_to(&src, &dest.join("tree"), OnExist::Fail, &control).unwrap();
     assert!(!src.exists(), "the source goes after a full copy");
     assert_eq!(fs::read(dest.join("tree/sub/b.txt")).unwrap(), b"bb");
     assert_eq!(control.files_done(), 2);
@@ -166,7 +166,7 @@ fn move_between_two_drives_copies_then_removes_the_source() {
     // A single file takes the same path.
     let file = root.join("single.txt");
     fs::write(&file, b"s").unwrap();
-    ops::move_to(&file, &dest.join("single.txt"), &control).unwrap();
+    ops::move_to(&file, &dest.join("single.txt"), OnExist::Fail, &control).unwrap();
     assert!(!file.exists());
     assert_eq!(fs::read(dest.join("single.txt")).unwrap(), b"s");
 

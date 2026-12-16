@@ -27,16 +27,20 @@ GitHub Actions (`.github/workflows/ci.yml`). The Windows tests in
 recycle bin, the drive list, hidden files, junctions and moves between
 drives.
 
-Both panes start in the current directory.
+Both panes start where you left them last time, or in the current directory
+on the first run.
 
 ## Keys
 
 | Key | Action |
 | --- | --- |
+| F1 | Key list |
 | Tab | Switch pane |
 | Up, Down, PgUp, PgDn, Home, End | Move the cursor |
 | Enter | Enter the selected folder, or open the file with its default program |
 | Backspace | Parent folder, cursor lands on the folder you left |
+| Alt+Left, Alt+Right | Back and forward through the folders this pane visited |
+| Ctrl+D | Bookmarks: Enter goes there, `a` adds the current folder, `d` removes |
 | typing | Filter the pane to names that contain the text. Backspace edits it, Esc clears it |
 | Insert, Space | Mark or unmark the entry and step down (Space only while no filter is typed) |
 | Ctrl+A | Mark every row on screen |
@@ -47,6 +51,7 @@ Both panes start in the current directory.
 | Ctrl+F3, Ctrl+F4, Ctrl+F5, Ctrl+F6 | Sort by name, extension, date, size. The same key again flips the direction |
 | Ctrl+R | Reload the pane |
 | Alt+F1, Alt+F2 | Drive menu for the left or right pane (type a letter to jump) |
+| F3 | View the file: text or hex, F4 switches, Esc closes |
 | F5 | Copy |
 | F6 | Move or rename |
 | F7 | New folder |
@@ -68,20 +73,31 @@ name. A name without a path is taken from the current folder. Ctrl+U clears
 the box. With several items marked the destination must be an existing
 folder, and the run stops at the first item that fails.
 
-Nothing is ever overwritten: when the target exists the operation stops with
-a message before it changes anything. Copy and move run on a worker thread
-with a progress box, and Esc cancels. A cancelled copy leaves the part that
-was already copied.
+When something with the same name is already at the destination, rcmd asks
+before it changes anything: overwrite (folders are merged, files inside are
+replaced), skip the existing items, keep both under a name like
+`report (2).txt`, or cancel. A file is never written over itself. Copy and
+move run on a worker thread with a progress box, and Esc cancels. A
+cancelled copy leaves the part that was already copied.
+
+The viewer reads the first 4 MiB of a file. It picks hex for binary files
+and text otherwise, understands UTF-8 and UTF-16, and replaces control
+characters so a file cannot send commands to the terminal.
+
+rcmd remembers both folders, the sort mode, the hidden files setting and the
+bookmarks in `%APPDATA%\rcmd\state.txt` (set `RCMD_STATE_FILE` to use another
+file). Folders given on the command line win: `rcmd C:\left D:\right`.
 
 ## Roadmap
 
-1. Done: copy, move and rename, new folder, delete to the recycle bin.
-   Still open here: an overwrite and merge dialog, and byte level progress
-   for single large files. Moving to `IFileOperation` would give both.
+1. Done: copy, move and rename, new folder, delete to the recycle bin, and
+   an overwrite, skip or keep both choice. Still open: byte level progress
+   for single large files.
 2. Done: open files with the default program on Enter.
 3. Done: multi select and type to filter.
 4. Done: sort modes and a size total in the pane footer.
 5. Refresh when a folder changes on disk, and background loading for very
    large or slow folders.
-6. Viewer (F3), command line at the bottom, bookmarks.
+6. Done: viewer (F3), folder history, bookmarks, remembered state.
+   Still open: command line at the bottom.
 7. Graphical front end on the same core.

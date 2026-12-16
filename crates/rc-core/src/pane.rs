@@ -20,16 +20,29 @@ pub struct Pane {
     filter: String,
     /// Names of marked entries. A mark survives the filter hiding its row.
     marked: HashSet<String>,
+    /// Folders visited, oldest first, and where in that list we are now.
+    history: Vec<PathBuf>,
+    history_pos: usize,
 }
+
+/// How many visited folders a pane remembers.
+const HISTORY_LIMIT: usize = 100;
 
 impl Pane {
     pub fn new(cwd: PathBuf) -> Self {
+        Self::open(cwd, Sort::default(), false)
+    }
+
+    /// A pane on `cwd` with a given sort and hidden file setting.
+    pub fn open(cwd: PathBuf, sort: Sort, show_hidden: bool) -> Self {
         let mut pane = Self {
+            history: vec![cwd.clone()],
+            history_pos: 0,
             cwd,
             entries: Vec::new(),
             selected: 0,
-            show_hidden: false,
-            sort: Sort::default(),
+            show_hidden,
+            sort,
             error: None,
             all: Vec::new(),
             filter: String::new(),
@@ -111,6 +124,50 @@ impl Pane {
     /// cannot be read the pane stays where it was and `error` says why.
     /// Returns true on success.
     pub fn change_dir(&mut self, dir: PathBuf) -> bool {
+        if !self.show_dir(dir) {
+            return false;
+        }
+        // A new visit cuts off whatever "forward" pointed at.
+        self.history.truncate(self.history_pos + 1);
+        if self.history.last() != Some(&self.cwd) {
+            self.history.push(self.cwd.clone());
+        }
+        if self.history.len() > HISTORY_LIMIT {
+            self.history.remove(0);
+        }
+        self.history_pos = self.history.len() - 1;
+        true
+    }
+
+    /// Go to the folder visited before this one. Returns false when there
+    /// is none or it cannot be read any more.
+    pub fn back(&mut self) -> bool {
+        self.history_pos > 0 && self.visit(self.history_pos - 1)
+    }
+
+    /// Undo a `back`.
+    pub fn forward(&mut self) -> bool {
+        self.history_pos + 1 < self.history.len() && self.visit(self.history_pos + 1)
+    }
+
+    fn visit(&mut self, index: usize) -> bool {
+        let left = self.cwd.clone();
+        let dir = self.history[index].clone();
+        if !self.show_dir(dir) {
+            return false;
+        }
+        self.history_pos = index;
+        // Coming back out of a folder, land on it, as Backspace does.
+        if left.parent() == Some(self.cwd.as_path()) {
+            if let Some(name) = left.file_name() {
+                self.select_name(&name.to_string_lossy());
+            }
+        }
+        true
+    }
+
+    /// Load `dir` into the pane without touching the history.
+    fn show_dir(&mut self, dir: PathBuf) -> bool {
         match read_dir(&dir, self.show_hidden) {
             Ok(mut entries) => {
                 sort_entries(&mut entries, self.sort);
@@ -384,6 +441,44 @@ mod tests {
         pane.sort_by(SortKey::Name);
         assert_eq!(pane.sort, Sort { key: SortKey::Name, reverse: false });
         assert_eq!(names(&pane), ["one.txt", "two.txt"]);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn back_and_forward_walk_the_visited_folders() {
+        let root = scratch("history");
+        fs::create_dir_all(root.join("a/deep")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+
+        let mut pane = Pane::new(root.clone());
+        assert!(!pane.back());
+        pane.change_dir(root.join("a"));
+        pane.change_dir(root.join("a/deep"));
+        pane.change_dir(root.join("b"));
+
+        assert!(pane.back());
+        assert_eq!(pane.cwd, root.join("a/deep"));
+        assert!(pane.back());
+        assert_eq!(pane.cwd, root.join("a"));
+        // Stepping out of "deep" puts the cursor on it.
+        assert_eq!(pane.selected_entry().unwrap().name, "deep");
+        assert!(pane.forward());
+        assert_eq!(pane.cwd, root.join("a/deep"));
+
+        // A new visit drops the forward part ("b").
+        pane.go_up();
+        assert_eq!(pane.cwd, root.join("a"));
+        assert!(!pane.forward());
+        assert!(pane.back());
+        assert_eq!(pane.cwd, root.join("a/deep"));
+
+        // A folder that is gone gives an error and leaves the pane alone.
+        fs::remove_dir_all(root.join("a/deep")).unwrap();
+        pane.change_dir(root.join("b"));
+        assert!(!pane.back());
+        assert_eq!(pane.cwd, root.join("b"));
+        assert!(pane.error.is_some());
 
         fs::remove_dir_all(&root).unwrap();
     }

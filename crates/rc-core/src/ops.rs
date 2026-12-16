@@ -16,6 +16,7 @@ pub struct Control {
     cancel: AtomicBool,
     files_done: AtomicU64,
     skipped: AtomicU64,
+    kept: AtomicU64,
     current: Mutex<String>,
 }
 
@@ -36,6 +37,11 @@ impl Control {
     /// Links to folders that were left out of a copy.
     pub fn skipped(&self) -> u64 {
         self.skipped.load(Ordering::Relaxed)
+    }
+
+    /// Items left alone because the target existed and the choice was skip.
+    pub fn kept(&self) -> u64 {
+        self.kept.load(Ordering::Relaxed)
     }
 
     /// Name of the file being worked on.
@@ -71,48 +77,97 @@ pub fn resolve_target(src: &Path, input: &str, base: &Path) -> PathBuf {
     }
 }
 
-/// Copy a file or a whole folder to `target`, which must not exist yet.
-pub fn copy_to(src: &Path, target: &Path, control: &Control) -> io::Result<()> {
-    check_target(src, target)?;
-    copy_tree(src, target, control)
+/// What to do when the place a copy or move is going to is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnExist {
+    /// Stop with an error before anything is changed.
+    #[default]
+    Fail,
+    /// Replace files. A folder is merged into the existing folder, and
+    /// files inside it replace files of the same name.
+    Overwrite,
+    /// Leave the existing item alone and go on with the next one.
+    Skip,
+    /// Keep both by giving the new one a name like `report (2).txt`.
+    KeepBoth,
 }
 
-/// Move or rename. Within one drive this is a rename. Across drives it is
-/// a copy followed by removing the source, and the source is only removed
-/// after the copy finished without error.
-pub fn move_to(src: &Path, target: &Path, control: &Control) -> io::Result<()> {
-    check_target(src, target)?;
+/// How many of `sources` already have something with their name in
+/// `dest_dir`. The front end uses this to decide whether to ask.
+pub fn existing_targets(sources: &[PathBuf], dest_dir: &Path) -> usize {
+    sources
+        .iter()
+        .filter_map(|src| src.file_name())
+        .filter(|name| fs::symlink_metadata(dest_dir.join(name)).is_ok())
+        .count()
+}
+
+/// The first free name next to `path`: `name (2).ext`, `name (3).ext`...
+pub fn unique_name(path: &Path) -> PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2..)
+        .map(|n| path.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|candidate| fs::symlink_metadata(candidate).is_err())
+        .expect("some number is always free")
+}
+
+/// Copy a file or a whole folder to `target`.
+pub fn copy_to(src: &Path, target: &Path, on_exist: OnExist, control: &Control) -> io::Result<()> {
+    let Some(place) = settle_target(src, target, on_exist, control)? else { return Ok(()) };
+    copy_tree(src, &place.path, place.merge, control)
+}
+
+/// Move or rename. Within one drive this is a rename. Across drives, or
+/// when a folder is merged into an existing one, it is a copy followed by
+/// removing the source, and the source is only removed after the copy
+/// finished without error.
+pub fn move_to(src: &Path, target: &Path, on_exist: OnExist, control: &Control) -> io::Result<()> {
+    let Some(place) = settle_target(src, target, on_exist, control)? else { return Ok(()) };
     control.begin(src)?;
-    match fs::rename(src, target) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-            copy_tree(src, target, control)?;
-            if control.skipped() > 0 {
-                // Something was left out of the copy, so the source stays.
-                return Err(io::Error::other(
-                    "copied, but links to folders were skipped, so the source was kept",
-                ));
-            }
-            if fs::symlink_metadata(src)?.is_dir() {
-                fs::remove_dir_all(src)
-            } else {
-                fs::remove_file(src)
-            }
+    let src_is_dir = fs::symlink_metadata(src)?.is_dir();
+    // A rename cannot merge two folders, so that case goes straight to copy.
+    if !(place.merge && src_is_dir) {
+        match fs::rename(src, &place.path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {}
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err),
+    }
+    copy_tree(src, &place.path, place.merge, control)?;
+    if control.skipped() > 0 {
+        // Something was left out of the copy, so the source stays.
+        return Err(io::Error::other(
+            "copied, but links to folders were skipped, so the source was kept",
+        ));
+    }
+    if src_is_dir {
+        fs::remove_dir_all(src)
+    } else {
+        fs::remove_file(src)
     }
 }
 
 /// Copy several files or folders into the folder `dest_dir`. Stops at the
 /// first one that fails; what was copied before it stays.
-pub fn copy_many(sources: &[PathBuf], dest_dir: &Path, control: &Control) -> io::Result<()> {
-    each_into(sources, dest_dir, |src, target| copy_to(src, target, control))
+pub fn copy_many(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    on_exist: OnExist,
+    control: &Control,
+) -> io::Result<()> {
+    each_into(sources, dest_dir, |src, target| copy_to(src, target, on_exist, control))
 }
 
 /// Move several files or folders into the folder `dest_dir`. Stops at the
 /// first one that fails; what was moved before it stays moved.
-pub fn move_many(sources: &[PathBuf], dest_dir: &Path, control: &Control) -> io::Result<()> {
-    each_into(sources, dest_dir, |src, target| move_to(src, target, control))
+pub fn move_many(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    on_exist: OnExist,
+    control: &Control,
+) -> io::Result<()> {
+    each_into(sources, dest_dir, |src, target| move_to(src, target, on_exist, control))
 }
 
 fn each_into(
@@ -258,30 +313,68 @@ pub fn open_default(path: &Path) -> io::Result<()> {
         .map(|_| ())
 }
 
-fn check_target(src: &Path, target: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(target).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} already exists", target.display()),
-        ));
-    }
+/// Where an item will really be written, after the choice for an existing
+/// target has been applied.
+struct Place {
+    path: PathBuf,
+    /// True when the target exists and is being overwritten or merged into.
+    merge: bool,
+}
+
+/// Check that the operation is safe and apply `on_exist`. Returns None
+/// when the item is to be skipped.
+fn settle_target(
+    src: &Path,
+    target: &Path,
+    on_exist: OnExist,
+    control: &Control,
+) -> io::Result<Option<Place>> {
+    let invalid = |text: &str| io::Error::new(io::ErrorKind::InvalidInput, text.to_string());
     let parent = target
         .parent()
         .filter(|p| p.is_dir())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "destination folder does not exist"))?;
+    let src_meta = fs::symlink_metadata(src)?;
+    let real_src = fs::canonicalize(src)?;
+    let real_parent = fs::canonicalize(parent)?;
     // A folder cannot be copied or moved into itself.
-    if let (Ok(src), Ok(parent)) = (fs::canonicalize(src), fs::canonicalize(parent)) {
-        if src.is_dir() && parent.starts_with(&src) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the destination is inside the source folder",
-            ));
+    if src_meta.is_dir() && real_parent.starts_with(&real_src) {
+        return Err(invalid("the destination is inside the source folder"));
+    }
+
+    let Ok(target_meta) = fs::symlink_metadata(target) else {
+        return Ok(Some(Place { path: target.to_path_buf(), merge: false }));
+    };
+    // From here on the target exists.
+    if let Ok(real_target) = fs::canonicalize(target) {
+        // Writing a file over itself would empty it.
+        if real_target == real_src {
+            return Err(invalid("source and destination are the same"));
+        }
+        if real_src.starts_with(&real_target) {
+            return Err(invalid("the source is inside the item it would replace"));
         }
     }
-    Ok(())
+    match on_exist {
+        OnExist::Fail => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", target.display()),
+        )),
+        OnExist::Skip => {
+            control.kept.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+        OnExist::KeepBoth => Ok(Some(Place { path: unique_name(target), merge: false })),
+        OnExist::Overwrite if src_meta.is_dir() != target_meta.is_dir() => Err(invalid(
+            "cannot replace a folder with a file, or a file with a folder",
+        )),
+        OnExist::Overwrite => Ok(Some(Place { path: target.to_path_buf(), merge: true })),
+    }
 }
 
-fn copy_tree(src: &Path, target: &Path, control: &Control) -> io::Result<()> {
+/// Copy `src` to `target`. With `merge`, folders that exist are filled in
+/// and files that exist are replaced; without it nothing may exist yet.
+fn copy_tree(src: &Path, target: &Path, merge: bool, control: &Control) -> io::Result<()> {
     control.begin(src)?;
     let meta = fs::symlink_metadata(src)?;
     if meta.is_dir() {
@@ -291,16 +384,24 @@ fn copy_tree(src: &Path, target: &Path, control: &Control) -> io::Result<()> {
             control.skipped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        fs::create_dir(target)?;
+        if !(merge && target.is_dir()) {
+            fs::create_dir(target)?;
+        }
         for item in fs::read_dir(src)? {
             let item = item?;
-            copy_tree(&item.path(), &target.join(item.file_name()), control)?;
+            copy_tree(&item.path(), &target.join(item.file_name()), merge, control)?;
         }
         return Ok(());
     }
     if meta.is_symlink() && fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false) {
         control.skipped.fetch_add(1, Ordering::Relaxed);
         return Ok(());
+    }
+    if !merge && fs::symlink_metadata(target).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", target.display()),
+        ));
     }
     fs::copy(src, target)?;
     control.files_done.fetch_add(1, Ordering::Relaxed);
@@ -339,12 +440,12 @@ mod tests {
         let control = Control::default();
         let target = resolve_target(&root.join("src"), "../dest", &root.join("src"));
         assert_eq!(target, root.join("src/../dest/src"));
-        copy_to(&root.join("src"), &target, &control).unwrap();
+        copy_to(&root.join("src"), &target, OnExist::Fail, &control).unwrap();
         assert_eq!(fs::read(root.join("dest/src/sub/b.txt")).unwrap(), b"bb");
         assert_eq!(control.files_done(), 2);
         assert!(root.join("src/a.txt").exists());
 
-        let again = copy_to(&root.join("src"), &target, &control).unwrap_err();
+        let again = copy_to(&root.join("src"), &target, OnExist::Fail, &control).unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -352,7 +453,7 @@ mod tests {
     #[test]
     fn refuses_to_copy_a_folder_into_itself() {
         let root = scratch("self");
-        let err = copy_to(&root.join("src"), &root.join("src/sub/src"), &Control::default())
+        let err = copy_to(&root.join("src"), &root.join("src/sub/src"), OnExist::Fail, &Control::default())
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(!root.join("src/sub/src").exists());
@@ -365,13 +466,13 @@ mod tests {
         let control = Control::default();
         let file = root.join("src/a.txt");
         let renamed = resolve_target(&file, "renamed.txt", &root.join("src"));
-        move_to(&file, &renamed, &control).unwrap();
+        move_to(&file, &renamed, OnExist::Fail, &control).unwrap();
         assert!(!file.exists());
         assert!(root.join("src/renamed.txt").exists());
 
         let into = resolve_target(&renamed, root.join("dest").to_str().unwrap(), &root.join("src"));
         assert_eq!(into, root.join("dest/renamed.txt"));
-        move_to(&renamed, &into, &control).unwrap();
+        move_to(&renamed, &into, OnExist::Fail, &control).unwrap();
         assert_eq!(fs::read(&into).unwrap(), b"a");
         fs::remove_dir_all(&root).unwrap();
     }
@@ -381,7 +482,7 @@ mod tests {
         let root = scratch("cancel");
         let control = Control::default();
         control.cancel();
-        let err = copy_to(&root.join("src"), &root.join("dest/src"), &control).unwrap_err();
+        let err = copy_to(&root.join("src"), &root.join("dest/src"), OnExist::Fail, &control).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(!root.join("dest/src").exists());
         fs::remove_dir_all(&root).unwrap();
@@ -392,24 +493,86 @@ mod tests {
         let root = scratch("many");
         let control = Control::default();
         let sources = [root.join("src/a.txt"), root.join("src/sub")];
-        copy_many(&sources, &root.join("dest"), &control).unwrap();
+        copy_many(&sources, &root.join("dest"), OnExist::Fail, &control).unwrap();
         assert!(root.join("dest/a.txt").exists());
         assert!(root.join("dest/sub/b.txt").exists());
 
         // a.txt is already there, so the move stops before touching anything.
-        let err = move_many(&sources, &root.join("dest"), &control).unwrap_err();
+        let err = move_many(&sources, &root.join("dest"), OnExist::Fail, &control).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert!(err.to_string().contains("0 of 2 done"));
         assert!(root.join("src/a.txt").exists());
 
         fs::remove_dir_all(root.join("dest")).unwrap();
         fs::create_dir(root.join("dest")).unwrap();
-        move_many(&sources, &root.join("dest"), &control).unwrap();
+        move_many(&sources, &root.join("dest"), OnExist::Fail, &control).unwrap();
         assert!(!root.join("src/a.txt").exists());
         assert!(root.join("dest/sub/b.txt").exists());
 
-        let missing = copy_many(&sources, &root.join("nowhere"), &control).unwrap_err();
+        let missing = copy_many(&sources, &root.join("nowhere"), OnExist::Fail, &control).unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn existing_targets_follow_the_chosen_policy() {
+        let root = scratch("exist");
+        let control = Control::default();
+        let src = root.join("src");
+        let dest = root.join("dest");
+        // dest already has src/a.txt with other content, and an extra file.
+        fs::create_dir_all(dest.join("src")).unwrap();
+        fs::write(dest.join("src/a.txt"), b"OLD").unwrap();
+        fs::write(dest.join("src/only-here.txt"), b"keep").unwrap();
+        assert_eq!(existing_targets(std::slice::from_ref(&src), &dest), 1);
+
+        // Skip leaves everything as it was.
+        copy_to(&src, &dest.join("src"), OnExist::Skip, &control).unwrap();
+        assert_eq!(control.kept(), 1);
+        assert_eq!(fs::read(dest.join("src/a.txt")).unwrap(), b"OLD");
+        assert!(!dest.join("src/sub").exists());
+
+        // Keep both writes a numbered copy next to it.
+        copy_to(&src, &dest.join("src"), OnExist::KeepBoth, &control).unwrap();
+        assert_eq!(fs::read(dest.join("src (2)/sub/b.txt")).unwrap(), b"bb");
+        assert_eq!(unique_name(&dest.join("src")), dest.join("src (3)"));
+        assert_eq!(unique_name(&src.join("a.txt")), src.join("a (2).txt"));
+
+        // Overwrite merges the folder and replaces the file inside it.
+        copy_to(&src, &dest.join("src"), OnExist::Overwrite, &control).unwrap();
+        assert_eq!(fs::read(dest.join("src/a.txt")).unwrap(), b"a");
+        assert_eq!(fs::read(dest.join("src/sub/b.txt")).unwrap(), b"bb");
+        assert_eq!(fs::read(dest.join("src/only-here.txt")).unwrap(), b"keep");
+
+        // A move with overwrite merges too, then removes the source.
+        fs::write(src.join("a.txt"), b"NEW").unwrap();
+        move_to(&src, &dest.join("src"), OnExist::Overwrite, &control).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(dest.join("src/a.txt")).unwrap(), b"NEW");
+        assert_eq!(fs::read(dest.join("src/only-here.txt")).unwrap(), b"keep");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn overwrite_never_writes_a_file_over_itself() {
+        let root = scratch("same");
+        let control = Control::default();
+        let file = root.join("src/a.txt");
+        for policy in [OnExist::Overwrite, OnExist::Fail, OnExist::KeepBoth, OnExist::Skip] {
+            let err = copy_to(&file, &file, policy, &control).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{policy:?}");
+            assert_eq!(fs::read(&file).unwrap(), b"a", "{policy:?}");
+        }
+        assert!(move_to(&file, &file, OnExist::Overwrite, &control).is_err());
+
+        // A file may not replace a folder, and a folder may not land on
+        // something that contains it.
+        fs::write(root.join("dest/sub"), b"file").unwrap();
+        let clash = copy_to(&root.join("src/sub"), &root.join("dest/sub"), OnExist::Overwrite, &control);
+        assert_eq!(clash.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        fs::create_dir_all(root.join("src/sub/src")).unwrap();
+        let inside = copy_to(&root.join("src/sub/src"), &root.join("src"), OnExist::Overwrite, &control);
+        assert_eq!(inside.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         fs::remove_dir_all(&root).unwrap();
     }
 
