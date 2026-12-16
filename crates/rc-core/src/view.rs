@@ -58,7 +58,7 @@ pub fn text_lines(bytes: &[u8]) -> Vec<String> {
 }
 
 fn utf16(bytes: &[u8], read: fn([u8; 2]) -> u16) -> String {
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| read([pair[0], pair[1]])).collect();
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| read(*pair)).collect();
     String::from_utf16_lossy(&units)
 }
 
