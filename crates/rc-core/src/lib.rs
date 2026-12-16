@@ -9,9 +9,10 @@ pub mod clipboard;
 pub mod meta;
 pub mod ops;
 mod pane;
+pub mod search;
 pub mod state;
 pub mod view;
 
 pub use drives::drives;
 pub use entry::{read_dir, sort_entries, Entry, Sort, SortKey};
-pub use pane::Pane;
+pub use pane::{Nav, Pane, Request};

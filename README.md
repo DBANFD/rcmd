@@ -55,6 +55,8 @@ on the first run.
 | F3 | View the file: text or hex, F4 switches, Esc closes |
 | Ctrl+P | Copy the path to the clipboard: full, quoted, name only, or folder |
 | Alt+C | Compare the files under the two cursors, byte for byte |
+| Alt+D | Mark what differs between the two panes: missing on the other side, different size, or newer |
+| Alt+F7, Ctrl+F | Find by name below the current folder. `*` and `?` work; without them the text may appear anywhere in the name. Enter on a hit goes to it |
 | F5 | Copy |
 | F6 | Move or rename |
 | F7 | New folder |
@@ -87,6 +89,13 @@ The viewer reads the first 4 MiB of a file. It picks hex for binary files
 and text otherwise, understands UTF-8 and UTF-16, and replaces control
 characters so a file cannot send commands to the terminal.
 
+Folders are read on a background thread. A folder that answers within a
+blink just appears; a slow one (a network share, a huge folder) shows
+"loading" in the pane title while the keyboard keeps working. Both panes
+are checked every two seconds and reload when files were added, removed or
+renamed. A file whose content changed does not change its folder, so use
+Ctrl+R to see new sizes.
+
 The properties panel shows what Explorer hides: whether a file carries the
 Mark of the Web and which address it was downloaded from, and any alternate
 data streams attached to it. Owner and signature are looked up through
@@ -103,13 +112,12 @@ file). Folders given on the command line win: `rcmd C:\left D:\right`.
 Done: browsing, drives, file operations with an overwrite choice, opening
 files, filter and multi select, sort modes, viewer, history, bookmarks,
 remembered state, properties with hashes and Mark of the Web, copy path,
-file compare, folder sizes.
+file compare, folder sizes, background loading, auto refresh, search,
+comparing the two panes.
 
 Next:
 
-1. Background loading for large or slow folders, and refresh when a folder
-   changes on disk.
-2. Recursive search by name, and comparing the two panes.
-3. Command line at the bottom, config file, archive browsing.
-4. Byte level progress for single large files.
-5. Graphical front end on the same core.
+1. Command line at the bottom, config file, archive browsing.
+2. Acting on search results as a list (copy, move, delete).
+3. Byte level progress for single large files.
+4. Graphical front end on the same core.

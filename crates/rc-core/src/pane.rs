@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::entry::{read_dir, sort_entries, Entry, Sort, SortKey};
@@ -23,6 +24,37 @@ pub struct Pane {
     /// Folders visited, oldest first, and where in that list we are now.
     history: Vec<PathBuf>,
     history_pos: usize,
+}
+
+/// Where a pane is asked to go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Nav {
+    To(PathBuf),
+    /// Into the folder under the cursor.
+    Enter,
+    Up,
+    Back,
+    Forward,
+    /// Read the current folder again, keeping cursor, filter and marks.
+    Reload,
+}
+
+/// A folder to read and what to do with the result. Made by `Pane::plan`,
+/// finished by `Pane::apply`.
+#[derive(Debug)]
+pub struct Request {
+    pub dir: PathBuf,
+    pub show_hidden: bool,
+    /// Name to put the cursor on afterwards.
+    pub select: Option<String>,
+    kind: Kind,
+}
+
+#[derive(Debug)]
+enum Kind {
+    Visit,
+    History(usize),
+    Reload,
 }
 
 /// How many visited folders a pane remembers.
@@ -55,21 +87,105 @@ impl Pane {
     /// Read the current directory again, keeping the cursor on the same
     /// name when it still exists. Filter and marks are kept too.
     pub fn reload(&mut self) {
-        let keep = self.selected_entry().map(|e| e.name.clone());
-        match read_dir(&self.cwd, self.show_hidden) {
-            Ok(mut entries) => {
-                sort_entries(&mut entries, self.sort);
-                self.all = entries;
-                self.error = None;
+        self.go(Nav::Reload);
+    }
+
+    /// Work out what `nav` would load, without touching the disk. None
+    /// when there is nowhere to go (no parent, no history, not a folder).
+    ///
+    /// Together with `apply` this lets a front end read the folder on
+    /// another thread, so a slow drive cannot freeze the screen.
+    pub fn plan(&self, nav: Nav) -> Option<Request> {
+        let leaving = |dir: &Path| {
+            // Coming out of a folder into its parent, land on that folder.
+            (self.cwd.parent() == Some(dir))
+                .then(|| self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .flatten()
+        };
+        let (dir, kind, select) = match nav {
+            Nav::To(dir) => (dir, Kind::Visit, None),
+            Nav::Enter => {
+                let entry = self.selected_entry().filter(|e| e.is_dir)?;
+                (entry.path.clone(), Kind::Visit, None)
             }
+            Nav::Up => {
+                let parent = self.cwd.parent()?.to_path_buf();
+                let select = leaving(&parent);
+                (parent, Kind::Visit, select)
+            }
+            Nav::Back => {
+                let index = self.history_pos.checked_sub(1)?;
+                let dir = self.history[index].clone();
+                let select = leaving(&dir);
+                (dir, Kind::History(index), select)
+            }
+            Nav::Forward => {
+                let index = self.history_pos + 1;
+                let dir = self.history.get(index)?.clone();
+                (dir, Kind::History(index), None)
+            }
+            Nav::Reload => {
+                let select = self.selected_entry().map(|e| e.name.clone());
+                (self.cwd.clone(), Kind::Reload, select)
+            }
+        };
+        Some(Request { dir, show_hidden: self.show_hidden, select, kind })
+    }
+
+    /// Put the result of reading `request.dir` into the pane. On an error
+    /// the pane stays where it was and `error` says why. Returns true on
+    /// success.
+    pub fn apply(&mut self, request: Request, listing: io::Result<Vec<Entry>>) -> bool {
+        let mut entries = match listing {
+            Ok(entries) => entries,
             Err(err) => {
-                self.all.clear();
-                self.error = Some(format!("{}: {err}", self.cwd.display()));
+                self.error = Some(format!("{}: {err}", request.dir.display()));
+                if matches!(request.kind, Kind::Reload) {
+                    // The folder we are showing can no longer be read.
+                    self.all.clear();
+                    self.apply_filter(None);
+                }
+                return false;
+            }
+        };
+        sort_entries(&mut entries, self.sort);
+        self.all = entries;
+        self.error = None;
+        match request.kind {
+            Kind::Reload => {
+                let all = &self.all;
+                self.marked.retain(|name| all.iter().any(|e| &e.name == name));
+            }
+            Kind::Visit | Kind::History(_) => {
+                self.cwd = request.dir;
+                self.filter.clear();
+                self.marked.clear();
             }
         }
-        let all = &self.all;
-        self.marked.retain(|name| all.iter().any(|e| &e.name == name));
-        self.apply_filter(keep.as_deref());
+        match request.kind {
+            Kind::Visit => {
+                // A new visit cuts off whatever "forward" pointed at.
+                self.history.truncate(self.history_pos + 1);
+                if self.history.last() != Some(&self.cwd) {
+                    self.history.push(self.cwd.clone());
+                }
+                if self.history.len() > HISTORY_LIMIT {
+                    self.history.remove(0);
+                }
+                self.history_pos = self.history.len() - 1;
+            }
+            Kind::History(index) => self.history_pos = index.min(self.history.len() - 1),
+            Kind::Reload => {}
+        }
+        self.apply_filter(request.select.as_deref());
+        true
+    }
+
+    /// Plan, read and apply in one go, on the calling thread.
+    fn go(&mut self, nav: Nav) -> bool {
+        let Some(request) = self.plan(nav) else { return false };
+        let listing = read_dir(&request.dir, request.show_hidden);
+        self.apply(request, listing)
     }
 
     pub fn selected_entry(&self) -> Option<&Entry> {
@@ -95,95 +211,33 @@ impl Pane {
     }
 
     /// Enter the selected directory. Returns false when the selection is
-    /// a file (opening files is the front end's decision).
+    /// a file (opening files is the front end's decision) or the folder
+    /// cannot be read.
     pub fn enter(&mut self) -> bool {
-        let Some(entry) = self.selected_entry() else { return false };
-        if !entry.is_dir {
-            return false;
-        }
-        let target = entry.path.clone();
-        self.change_dir(target);
-        true
+        self.go(Nav::Enter)
     }
 
     /// Go to the parent directory and put the cursor on the folder we left.
     pub fn go_up(&mut self) {
-        let Some(parent) = self.cwd.parent().map(Path::to_path_buf) else { return };
-        let came_from = self
-            .cwd
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
-        if self.change_dir(parent) {
-            if let Some(name) = came_from {
-                self.select_name(&name);
-            }
-        }
+        self.go(Nav::Up);
     }
 
     /// Switch to `dir`, dropping the filter and the marks. When `dir`
     /// cannot be read the pane stays where it was and `error` says why.
     /// Returns true on success.
     pub fn change_dir(&mut self, dir: PathBuf) -> bool {
-        if !self.show_dir(dir) {
-            return false;
-        }
-        // A new visit cuts off whatever "forward" pointed at.
-        self.history.truncate(self.history_pos + 1);
-        if self.history.last() != Some(&self.cwd) {
-            self.history.push(self.cwd.clone());
-        }
-        if self.history.len() > HISTORY_LIMIT {
-            self.history.remove(0);
-        }
-        self.history_pos = self.history.len() - 1;
-        true
+        self.go(Nav::To(dir))
     }
 
     /// Go to the folder visited before this one. Returns false when there
     /// is none or it cannot be read any more.
     pub fn back(&mut self) -> bool {
-        self.history_pos > 0 && self.visit(self.history_pos - 1)
+        self.go(Nav::Back)
     }
 
     /// Undo a `back`.
     pub fn forward(&mut self) -> bool {
-        self.history_pos + 1 < self.history.len() && self.visit(self.history_pos + 1)
-    }
-
-    fn visit(&mut self, index: usize) -> bool {
-        let left = self.cwd.clone();
-        let dir = self.history[index].clone();
-        if !self.show_dir(dir) {
-            return false;
-        }
-        self.history_pos = index;
-        // Coming back out of a folder, land on it, as Backspace does.
-        if left.parent() == Some(self.cwd.as_path()) {
-            if let Some(name) = left.file_name() {
-                self.select_name(&name.to_string_lossy());
-            }
-        }
-        true
-    }
-
-    /// Load `dir` into the pane without touching the history.
-    fn show_dir(&mut self, dir: PathBuf) -> bool {
-        match read_dir(&dir, self.show_hidden) {
-            Ok(mut entries) => {
-                sort_entries(&mut entries, self.sort);
-                self.cwd = dir;
-                self.all = entries;
-                self.filter.clear();
-                self.marked.clear();
-                self.error = None;
-                self.apply_filter(None);
-                true
-            }
-            Err(err) => {
-                self.error = Some(format!("{}: {err}", dir.display()));
-                false
-            }
-        }
+        self.go(Nav::Forward)
     }
 
     pub fn toggle_hidden(&mut self) {
@@ -295,6 +349,18 @@ impl Pane {
     /// Mark every row that is on screen (so with a filter, the matches).
     pub fn mark_all(&mut self) {
         self.marked.extend(self.entries.iter().map(|e| e.name.clone()));
+    }
+
+    /// Everything in the folder, whatever the filter shows.
+    pub fn all_entries(&self) -> &[Entry] {
+        &self.all
+    }
+
+    /// Replace the marks with every entry `wanted` says yes to. Returns
+    /// how many were marked.
+    pub fn mark_where(&mut self, wanted: impl Fn(&Entry) -> bool) -> usize {
+        self.marked = self.all.iter().filter(|e| wanted(e)).map(|e| e.name.clone()).collect();
+        self.marked.len()
     }
 
     pub fn clear_marks(&mut self) {
@@ -479,6 +545,51 @@ mod tests {
         assert!(!pane.back());
         assert_eq!(pane.cwd, root.join("b"));
         assert!(pane.error.is_some());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn plan_and_apply_work_without_reading_in_between() {
+        let root = scratch("plan");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/file.txt"), b"1").unwrap();
+        fs::write(root.join("top.txt"), b"1").unwrap();
+
+        let mut pane = Pane::new(root.clone());
+        assert!(pane.plan(Nav::Back).is_none());
+        pane.select_name("top.txt");
+        assert!(pane.plan(Nav::Enter).is_none(), "a file is not entered");
+
+        // Read the folder ourselves, as a worker thread would.
+        pane.select_name("a");
+        let request = pane.plan(Nav::Enter).unwrap();
+        assert_eq!(request.dir, root.join("a"));
+        let listing = read_dir(&request.dir, request.show_hidden);
+        assert!(pane.apply(request, listing));
+        assert_eq!(pane.cwd, root.join("a"));
+        assert_eq!(pane.entries[0].name, "file.txt");
+
+        // Up selects the folder we left; the caller may override that.
+        let request = pane.plan(Nav::Up).unwrap();
+        assert_eq!(request.select.as_deref(), Some("a"));
+        let mut request = request;
+        request.select = Some("top.txt".into());
+        let listing = read_dir(&request.dir, false);
+        assert!(pane.apply(request, listing));
+        assert_eq!(pane.selected_entry().unwrap().name, "top.txt");
+
+        // A failed read leaves the pane where it is.
+        let request = pane.plan(Nav::To(root.join("missing"))).unwrap();
+        let listing = read_dir(&request.dir, false);
+        assert!(!pane.apply(request, listing));
+        assert_eq!(pane.cwd, root);
+        assert!(pane.error.is_some());
+
+        // Marking by rule.
+        assert_eq!(pane.mark_where(|e| e.name.ends_with(".txt")), 1);
+        assert_eq!(pane.targets(), [root.join("top.txt")]);
+        assert_eq!(pane.all_entries().len(), 2);
 
         fs::remove_dir_all(&root).unwrap();
     }

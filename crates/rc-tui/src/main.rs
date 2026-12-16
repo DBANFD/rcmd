@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -23,7 +23,8 @@ use ratatui::{DefaultTerminal, Frame};
 use rc_core::meta::{self, Facts, Stream, Trust, Zone};
 use rc_core::ops::{self, Control, OnExist};
 use rc_core::state::{self, PaneState, State};
-use rc_core::{drives, Entry, Pane, Sort, SortKey};
+use rc_core::search::{self, Found};
+use rc_core::{drives, read_dir, Entry, Nav, Pane, Request, Sort, SortKey};
 
 mod viewer;
 
@@ -56,6 +57,12 @@ struct App {
     bg_tx: Sender<Bg>,
     bg_rx: Receiver<Bg>,
     bg_pending: usize,
+    /// A folder that is still being read for a pane, when it takes long.
+    loading: [Option<Loading>; 2],
+    /// Folder and its change time as last seen, to notice changes on disk.
+    stamps: [Option<Stamp>; 2],
+    last_check: Instant,
+    check_running: bool,
     /// Folder sizes that were calculated on request, by full path.
     dir_sizes: HashMap<PathBuf, u64>,
     bookmarks: Vec<PathBuf>,
@@ -77,13 +84,36 @@ enum Dialog {
     Viewer(Viewer),
     Bookmarks { selected: usize },
     Properties(Box<Props>),
+    /// Search hits. Enter goes to the selected one.
+    Results { root: PathBuf, hits: Vec<PathBuf>, more: bool, selected: usize },
     /// Which form of the path goes to the clipboard.
     CopyPath { path: PathBuf },
     Help,
 }
 
+/// A folder read that did not finish at once.
+struct Loading {
+    request: Request,
+    result: Receiver<io::Result<Vec<Entry>>>,
+}
+
+/// A folder and when it last changed.
+type Stamp = (PathBuf, Option<SystemTime>);
+
+/// How long a folder may take to read before the pane shows "loading"
+/// and the keyboard is given back.
+const LOAD_WAIT: Duration = Duration::from_millis(60);
+
+/// How often the open folders are checked for changes on disk.
+const REFRESH_EVERY: Duration = Duration::from_secs(2);
+
+/// Most search hits kept and shown.
+const SEARCH_LIMIT: usize = 5000;
+
 /// What a background lookup sends back.
 enum Bg {
+    Stamps([Stamp; 2]),
+    Found { root: PathBuf, found: Found },
     DirSize { path: PathBuf, size: u64 },
     Trust { path: PathBuf, trust: Result<Trust, String> },
     Hash { path: PathBuf, hash: Result<String, String> },
@@ -114,6 +144,7 @@ enum InputAction {
     Copy(Vec<PathBuf>),
     Move(Vec<PathBuf>),
     MakeDir,
+    Search,
 }
 
 struct DriveMenu {
@@ -123,10 +154,18 @@ struct DriveMenu {
     selected: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    /// Copy or move: counts files, Esc cancels.
+    Transfer,
+    /// The shell does it in one step, so it cannot be cancelled.
+    Delete,
+    Search,
+}
+
 struct Job {
     label: String,
-    /// False for delete, which the shell does in one step.
-    cancellable: bool,
+    kind: JobKind,
     control: Arc<Control>,
     handle: JoinHandle<io::Result<()>>,
 }
@@ -150,6 +189,10 @@ impl App {
             bg_tx,
             bg_rx,
             bg_pending: 0,
+            loading: [None, None],
+            stamps: [None, None],
+            last_check: Instant::now(),
+            check_running: false,
             dir_sizes: HashMap::new(),
             panes: [pane(0), pane(1)],
             active: saved.active.min(1),
@@ -184,18 +227,97 @@ impl App {
     fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         while !self.quit {
             terminal.draw(|frame| self.draw(frame))?;
-            if self.job.is_some() || self.bg_pending > 0 {
-                // Keep redrawing while a worker or a lookup is running.
-                if event::poll(Duration::from_millis(50))? {
-                    self.read_event()?;
-                }
-                self.finish_job_if_done();
-                self.take_background_results();
-            } else {
+            let busy = self.job.is_some()
+                || self.bg_pending > 0
+                || self.loading.iter().any(Option::is_some);
+            // Wake up often while something is running, and now and then
+            // otherwise to notice folders that changed on disk.
+            let wait = Duration::from_millis(if busy { 50 } else { 500 });
+            if event::poll(wait)? {
                 self.read_event()?;
             }
+            self.finish_job_if_done();
+            self.take_background_results();
+            self.take_loaded_folders();
+            self.check_for_changes();
         }
         Ok(())
+    }
+
+    /// Take a pane somewhere. The folder is read on another thread; when
+    /// it answers quickly the pane just changes, and when it is slow the
+    /// pane says "loading" and the keyboard keeps working. `select` puts
+    /// the cursor on a name once the folder is in.
+    fn navigate(&mut self, index: usize, nav: Nav, select: Option<String>) {
+        let Some(mut request) = self.panes[index].plan(nav) else { return };
+        if select.is_some() {
+            request.select = select;
+        }
+        let (tx, result) = mpsc::channel();
+        let (dir, show_hidden) = (request.dir.clone(), request.show_hidden);
+        thread::spawn(move || {
+            // If nobody waits any more the result is simply dropped.
+            let _ = tx.send(read_dir(&dir, show_hidden));
+        });
+        match result.recv_timeout(LOAD_WAIT) {
+            Ok(listing) => self.show_loaded(index, request, listing),
+            // Replaces an older slow read for the same pane, if any.
+            Err(_) => self.loading[index] = Some(Loading { request, result }),
+        }
+    }
+
+    fn show_loaded(&mut self, index: usize, request: Request, listing: io::Result<Vec<Entry>>) {
+        self.loading[index] = None;
+        let pane = &mut self.panes[index];
+        pane.apply(request, listing);
+        if let Some(error) = pane.error.take() {
+            self.status = error;
+        }
+    }
+
+    fn take_loaded_folders(&mut self) {
+        for index in 0..2 {
+            let Some(loading) = &self.loading[index] else { continue };
+            let listing = match loading.result.try_recv() {
+                Ok(listing) => listing,
+                Err(mpsc::TryRecvError::Empty) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("reading stopped")),
+            };
+            if let Some(Loading { request, .. }) = self.loading[index].take() {
+                self.show_loaded(index, request, listing);
+            }
+        }
+    }
+
+    /// Every couple of seconds, look at the change time of both folders on
+    /// a background thread and reload a pane whose folder changed. This
+    /// notices files that were added, removed or renamed. A file that only
+    /// changed its content does not change the folder; Ctrl+R shows that.
+    fn check_for_changes(&mut self) {
+        if self.check_running || self.job.is_some() || self.last_check.elapsed() < REFRESH_EVERY {
+            return;
+        }
+        self.check_running = true;
+        let dirs = [self.panes[0].cwd.clone(), self.panes[1].cwd.clone()];
+        self.spawn_background(move || {
+            Bg::Stamps(dirs.map(|dir| {
+                let modified = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+                (dir, modified)
+            }))
+        });
+    }
+
+    fn apply_stamps(&mut self, stamps: [Stamp; 2]) {
+        self.check_running = false;
+        self.last_check = Instant::now();
+        for (index, stamp) in stamps.into_iter().enumerate() {
+            let same_folder = self.panes[index].cwd == stamp.0;
+            let changed = matches!(&self.stamps[index], Some(old) if old.0 == stamp.0 && old.1 != stamp.1);
+            self.stamps[index] = Some(stamp);
+            if same_folder && changed && self.loading[index].is_none() {
+                self.navigate(index, Nav::Reload, None);
+            }
+        }
     }
 
     fn read_event(&mut self) -> io::Result<()> {
@@ -210,7 +332,7 @@ impl App {
 
     fn on_key(&mut self, key: KeyEvent) {
         if let Some(job) = &self.job {
-            if key.code == KeyCode::Esc && job.cancellable {
+            if key.code == KeyCode::Esc && job.kind != JobKind::Delete {
                 job.control.cancel();
             }
             return;
@@ -228,6 +350,7 @@ impl App {
                 }
             }
             Dialog::Properties(_) => self.on_properties_key(key),
+            Dialog::Results { .. } => self.on_results_key(key),
             Dialog::CopyPath { .. } => self.on_copy_path_key(key),
             Dialog::Help => self.dialog = Dialog::None,
         }
@@ -247,6 +370,19 @@ impl App {
         while let Ok(result) = self.bg_rx.try_recv() {
             self.bg_pending = self.bg_pending.saturating_sub(1);
             match result {
+                Bg::Stamps(stamps) => self.apply_stamps(stamps),
+                Bg::Found { root, found } => {
+                    if found.hits.is_empty() {
+                        self.status = "Nothing found.".into();
+                    } else {
+                        self.dialog = Dialog::Results {
+                            root,
+                            hits: found.hits,
+                            more: found.more,
+                            selected: 0,
+                        };
+                    }
+                }
                 Bg::DirSize { path, size } => {
                     self.dir_sizes.insert(path, size);
                 }
@@ -407,12 +543,11 @@ impl App {
                 }
             }
             KeyCode::F(3) if !ctrl => self.view_selected(),
-            KeyCode::Left if alt => {
-                pane.back();
-            }
-            KeyCode::Right if alt => {
-                pane.forward();
-            }
+            KeyCode::Left if alt => self.navigate(self.active, Nav::Back, None),
+            KeyCode::Right if alt => self.navigate(self.active, Nav::Forward, None),
+            KeyCode::F(7) if alt => self.ask_search(),
+            KeyCode::Char('f') if ctrl && !alt => self.ask_search(),
+            KeyCode::Char('d') if alt && !ctrl => self.compare_panes(),
             KeyCode::Char('d') if ctrl && !alt => self.dialog = Dialog::Bookmarks { selected: 0 },
             // Sort: Ctrl+F3 to Ctrl+F6 pick a mode (again to flip it), F9
             // steps to the next mode and Shift+F9 flips the direction.
@@ -433,7 +568,7 @@ impl App {
             KeyCode::End => pane.select_last(),
             // Backspace edits the filter first, and goes up when there is none.
             KeyCode::Backspace if !pane.filter().is_empty() => pane.pop_filter(),
-            KeyCode::Backspace => pane.go_up(),
+            KeyCode::Backspace => self.navigate(self.active, Nav::Up, None),
             // Esc drops the filter first, then the marks.
             KeyCode::Esc if !pane.filter().is_empty() => pane.clear_filter(),
             KeyCode::Esc => pane.clear_marks(),
@@ -443,8 +578,11 @@ impl App {
                 pane.move_by(1);
             }
             KeyCode::Char('a') if ctrl && !alt => pane.mark_all(),
-            KeyCode::Char('r') if ctrl && !alt => pane.reload(),
-            KeyCode::Char('h') if alt && !ctrl => pane.toggle_hidden(),
+            KeyCode::Char('r') if ctrl && !alt => self.navigate(self.active, Nav::Reload, None),
+            KeyCode::Char('h') if alt && !ctrl => {
+                pane.show_hidden = !pane.show_hidden;
+                self.navigate(self.active, Nav::Reload, None);
+            }
             KeyCode::F(5) => self.ask_copy_or_move(false),
             KeyCode::F(6) => self.ask_copy_or_move(true),
             KeyCode::F(7) => {
@@ -481,14 +619,97 @@ impl App {
 
     /// Enter: go into a folder, or open a file with its default program.
     fn open_selected(&mut self) {
-        let pane = &mut self.panes[self.active];
-        if pane.enter() {
+        let Some(entry) = self.panes[self.active].selected_entry() else { return };
+        if entry.is_dir {
+            self.navigate(self.active, Nav::Enter, None);
             return;
         }
-        let Some(entry) = pane.selected_entry() else { return };
         self.status = match ops::open_default(&entry.path) {
             Ok(()) => format!("Opened {}", entry.name),
             Err(err) => format!("Could not open {}: {err}", entry.name),
+        };
+    }
+
+    /// Alt+F7 or Ctrl+F: ask what to look for below the current folder.
+    fn ask_search(&mut self) {
+        self.dialog = Dialog::Input {
+            title: format!(
+                "Find by name below {} (* and ? allowed)",
+                self.panes[self.active].cwd.display()
+            ),
+            value: String::new(),
+            action: InputAction::Search,
+        };
+    }
+
+    fn start_search(&mut self, pattern: String, root: PathBuf) {
+        let tx = self.bg_tx.clone();
+        self.bg_pending += 1;
+        let label = format!("Search for {}", pattern.trim());
+        self.start_job(label, JobKind::Search, move |control| {
+            let found = search::find(&root, &pattern, control, SEARCH_LIMIT);
+            let _ = tx.send(Bg::Found { root, found });
+            Ok(())
+        });
+    }
+
+    fn on_results_key(&mut self, key: KeyEvent) {
+        let Dialog::Results { hits, selected, .. } = &mut self.dialog else { return };
+        let last = hits.len().saturating_sub(1);
+        let page = self.page.max(1);
+        match key.code {
+            KeyCode::Esc => self.dialog = Dialog::None,
+            KeyCode::Up => *selected = selected.saturating_sub(1),
+            KeyCode::Down => *selected = (*selected + 1).min(last),
+            KeyCode::PageUp => *selected = selected.saturating_sub(page),
+            KeyCode::PageDown => *selected = (*selected + page).min(last),
+            KeyCode::Home => *selected = 0,
+            KeyCode::End => *selected = last,
+            KeyCode::Enter => {
+                // Go to the folder the hit is in and put the cursor on it.
+                let hit = hits[*selected].clone();
+                self.dialog = Dialog::None;
+                if let (Some(parent), Some(name)) = (hit.parent(), hit.file_name()) {
+                    let name = name.to_string_lossy().into_owned();
+                    self.navigate(self.active, Nav::To(parent.to_path_buf()), Some(name));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Alt+D: mark what differs between the two panes. A file is marked
+    /// when the other side lacks it, has a different size, or has an older
+    /// copy. A folder is marked when the other side lacks it.
+    fn compare_panes(&mut self) {
+        type Index = HashMap<String, (bool, u64, Option<SystemTime>)>;
+        let index = |pane: &Pane| -> Index {
+            pane.all_entries()
+                .iter()
+                .map(|e| (e.name.to_lowercase(), (e.is_dir, e.size, e.modified)))
+                .collect()
+        };
+        let differs = |entry: &Entry, other: &Index| match other.get(&entry.name.to_lowercase()) {
+            None => true,
+            Some((is_dir, _, _)) if *is_dir || entry.is_dir => *is_dir != entry.is_dir,
+            Some((_, size, _)) if *size != entry.size => true,
+            // Same size: mark only the newer one. Two seconds of slack,
+            // because some file systems store times that coarsely.
+            Some((_, _, Some(theirs))) => entry
+                .modified
+                .and_then(|ours| ours.duration_since(*theirs).ok())
+                .is_some_and(|ahead| ahead > Duration::from_secs(2)),
+            Some(_) => false,
+        };
+        let (left, right) = (index(&self.panes[0]), index(&self.panes[1]));
+        let marked_left = self.panes[0].mark_where(|e| differs(e, &right));
+        let marked_right = self.panes[1].mark_where(|e| differs(e, &left));
+        self.status = if marked_left + marked_right == 0 {
+            "The two folders hold the same names, sizes and dates.".into()
+        } else {
+            format!(
+                "Marked {marked_left} left and {marked_right} right: missing on the other side, different size, or newer."
+            )
         };
     }
 
@@ -515,9 +736,7 @@ impl App {
             KeyCode::Enter => {
                 if let Some(dir) = self.bookmarks.get(*selected).cloned() {
                     self.dialog = Dialog::None;
-                    let pane = &mut self.panes[self.active];
-                    pane.change_dir(dir);
-                    self.status = pane.error.take().unwrap_or_default();
+                    self.navigate(self.active, Nav::To(dir), None);
                 }
             }
             KeyCode::Insert | KeyCode::Char('a') => {
@@ -592,13 +811,14 @@ impl App {
         match action {
             InputAction::MakeDir => match ops::make_dir(&base, &value) {
                 Ok(path) => {
-                    self.reload_panes();
-                    if let Some(name) = path.file_name() {
-                        self.panes[self.active].select_name(&name.to_string_lossy());
-                    }
+                    // Show it in both panes and put the cursor on it here.
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                    self.navigate(1 - self.active, Nav::Reload, None);
+                    self.navigate(self.active, Nav::Reload, name);
                 }
                 Err(err) => self.status = format!("New folder failed: {err}"),
             },
+            InputAction::Search => self.start_search(value, base),
             InputAction::Copy(sources) => self.start_transfer(sources, &value, &base, false),
             InputAction::Move(sources) => self.start_transfer(sources, &value, &base, true),
         }
@@ -650,7 +870,7 @@ impl App {
             1 => format!("{verb} to {}", target.display()),
             count => format!("{verb} {count} items to {}", target.display()),
         };
-        self.start_job(label, true, move |control| match (sources.as_slice(), moving) {
+        self.start_job(label, JobKind::Transfer, move |control| match (sources.as_slice(), moving) {
             ([src], false) => ops::copy_to(src, &target, on_exist, control),
             ([src], true) => ops::move_to(src, &target, on_exist, control),
             (many, false) => ops::copy_many(many, &target, on_exist, control),
@@ -668,7 +888,7 @@ impl App {
                     return;
                 };
                 let label = format!("Delete {}", describe(&paths));
-                self.start_job(label, false, move |_| ops::delete_to_trash(&paths));
+                self.start_job(label, JobKind::Delete, move |_| ops::delete_to_trash(&paths));
                 self.panes[self.active].clear_marks();
             }
             KeyCode::Esc | KeyCode::Char('n') => self.dialog = Dialog::None,
@@ -679,13 +899,13 @@ impl App {
     fn start_job(
         &mut self,
         label: String,
-        cancellable: bool,
+        kind: JobKind,
         work: impl FnOnce(&Control) -> io::Result<()> + Send + 'static,
     ) {
         let control = Arc::new(Control::default());
         let worker = Arc::clone(&control);
         let handle = thread::spawn(move || work(&worker));
-        self.job = Some(Job { label, cancellable, control, handle });
+        self.job = Some(Job { label, kind, control, handle });
     }
 
     fn finish_job_if_done(&mut self) {
@@ -710,8 +930,8 @@ impl App {
     }
 
     fn reload_panes(&mut self) {
-        for pane in &mut self.panes {
-            pane.reload();
+        for index in 0..2 {
+            self.navigate(index, Nav::Reload, None);
         }
     }
 
@@ -747,9 +967,7 @@ impl App {
         if let Some(drive) = chosen {
             close = true;
             self.active = index;
-            let pane = &mut self.panes[index];
-            pane.change_dir(drive);
-            self.status = pane.error.take().unwrap_or_default();
+            self.navigate(index, Nav::To(drive), None);
         }
         if close {
             self.dialog = Dialog::None;
@@ -769,8 +987,10 @@ impl App {
         // Two border rows and one header row are not list rows.
         self.page = main.height.saturating_sub(3) as usize;
 
-        draw_pane(frame, left, &self.panes[0], self.active == 0, &self.dir_sizes);
-        draw_pane(frame, right, &self.panes[1], self.active == 1, &self.dir_sizes);
+        for (index, area) in [left, right].into_iter().enumerate() {
+            let loading = self.loading[index].as_ref().map(|l| l.request.dir.as_path());
+            draw_pane(frame, area, &self.panes[index], self.active == index, &self.dir_sizes, loading);
+        }
 
         let status_text = if self.status.is_empty() {
             self.panes[self.active]
@@ -784,14 +1004,14 @@ impl App {
         frame.render_widget(key_bar(), keys);
 
         if let Some(job) = &self.job {
-            let text = if job.cancellable {
-                format!(
+            let text = match job.kind {
+                JobKind::Transfer => format!(
                     "{} files done\n{}\n\nEsc cancels",
                     job.control.files_done(),
                     job.control.current()
-                )
-            } else {
-                "Working...".to_string()
+                ),
+                JobKind::Delete => "Working...".to_string(),
+                JobKind::Search => "Searching...\n\nEsc stops and shows what was found".to_string(),
             };
             draw_box(frame, main, &job.label, &text);
             return;
@@ -801,6 +1021,9 @@ impl App {
             Dialog::None => {}
             Dialog::Viewer(viewer) => viewer.draw(frame, whole),
             Dialog::Help => draw_box(frame, main, "Keys (any key closes)", HELP),
+            Dialog::Results { root, hits, more, selected } => {
+                draw_results(frame, main, root, hits, *more, *selected);
+            }
             Dialog::Properties(props) => {
                 draw_box(frame, main, "Properties", &properties_text(props));
             }
@@ -851,6 +1074,7 @@ fn draw_pane(
     pane: &Pane,
     active: bool,
     dir_sizes: &HashMap<PathBuf, u64>,
+    loading: Option<&Path>,
 ) {
     let border = if active {
         Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
@@ -865,7 +1089,10 @@ fn draw_pane(
     };
     let mut block = Block::bordered()
         .border_style(border)
-        .title(format!(" {} ", pane.cwd.display()))
+        .title(match loading {
+            Some(dir) => format!(" {}  (loading {}...) ", pane.cwd.display(), dir.display()),
+            None => format!(" {} ", pane.cwd.display()),
+        })
         .title_bottom(Line::from(count).right_aligned());
     // Bottom left: what is typed in the filter and what is marked.
     let mut notes = Vec::new();
@@ -1058,6 +1285,8 @@ Insert/Space  mark and step down   Ctrl+A     mark all shown
 F2            properties, hash     Ctrl+P     copy path
 F3            view file            F4 in the viewer: text or hex
 Alt+C         compare the two files under the cursors
+Alt+D         mark what differs between the two panes
+Alt+F7/Ctrl+F find by name below this folder
 Space on a folder also works out its size
 F5            copy                 F6         move or rename
 F7            new folder           F8/Delete  recycle bin
@@ -1066,6 +1295,36 @@ Ctrl+F3..F6   sort by name, extension, date, size
 Ctrl+D        bookmarks            Alt+F1/F2  drive for left/right pane
 Alt+H         hidden files         Ctrl+R     reload
 F10/Ctrl+Q    quit";
+
+fn draw_results(
+    frame: &mut Frame,
+    area: Rect,
+    root: &Path,
+    hits: &[PathBuf],
+    more: bool,
+    selected: usize,
+) {
+    let count = if more {
+        format!(" first {} hits, there are more ", hits.len())
+    } else {
+        format!(" {} hits ", hits.len())
+    };
+    let block = Block::bordered()
+        .border_style(Style::new().fg(Color::Yellow))
+        .title(format!(" Found below {} ", root.display()))
+        .title_bottom(" Enter go there  Esc close ")
+        .title_bottom(Line::from(count).right_aligned());
+    // Show each hit as a path from the folder that was searched.
+    let items = hits.iter().map(|hit| {
+        ListItem::new(hit.strip_prefix(root).unwrap_or(hit).display().to_string())
+    });
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::new().bg(Color::Cyan).fg(Color::Black));
+    let mut state = ListState::default().with_selected(Some(selected));
+    frame.render_widget(Clear, area);
+    frame.render_stateful_widget(list, area, &mut state);
+}
 
 fn draw_bookmarks(frame: &mut Frame, within: Rect, bookmarks: &[PathBuf], selected: usize) {
     let width = 70.min(within.width);
