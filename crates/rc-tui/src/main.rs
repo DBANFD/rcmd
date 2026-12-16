@@ -997,12 +997,7 @@ fn properties_text(props: &Props) -> String {
         Some(Ok(trust)) => {
             lines.push(format!("Owner       {}", or_unknown(&trust.owner)));
             if !facts.is_dir {
-                let signer = if trust.signer.is_empty() {
-                    String::new()
-                } else {
-                    format!(", signed by {}", trust.signer)
-                };
-                lines.push(format!("Signature   {}{signer}", or_unknown(&trust.signature)));
+                lines.push(format!("Signature   {}", trust.signature_text()));
             }
         }
     }
@@ -1254,7 +1249,7 @@ mod tests {
         }));
         props.hash = Some(Ok("abc123".into()));
         let text = properties_text(&props);
-        assert!(text.contains("Signature   Valid, signed by Example Corp"));
+        assert!(text.contains("Signature   valid, signed by Example Corp"));
         assert!(text.contains("SHA-256     abc123"));
         assert!(text.contains("c copies the hash"));
     }

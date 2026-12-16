@@ -183,6 +183,29 @@ pub struct Trust {
     pub signer: String,
 }
 
+impl Trust {
+    /// The signature status in plain words.
+    pub fn signature_text(&self) -> String {
+        let by = if self.signer.is_empty() {
+            String::new()
+        } else {
+            format!(" by {}", self.signer)
+        };
+        match self.signature.as_str() {
+            "Valid" => format!("valid, signed{by}"),
+            "NotSigned" => "not signed".to_string(),
+            // What Windows answers for file types that cannot be signed.
+            "UnknownError" if self.signer.is_empty() => {
+                "none (this kind of file cannot carry a signature)".to_string()
+            }
+            "HashMismatch" => format!("INVALID, the file changed after it was signed{by}"),
+            "NotTrusted" => format!("signed{by}, but the signer is not trusted here"),
+            "" => "unknown".to_string(),
+            other => format!("{other}{by}"),
+        }
+    }
+}
+
 /// Ask Windows for the owner and, for a file, the Authenticode signature.
 ///
 /// This runs Windows PowerShell, which also understands catalog signed
@@ -245,6 +268,20 @@ mod tests {
         assert_eq!((bare.id, bare.referrer, bare.host), (1, None, None));
         assert_eq!(parse_zone("nothing useful"), None);
         assert_eq!(parse_zone("ZoneId=abc"), None);
+    }
+
+    #[test]
+    fn signature_status_reads_as_plain_words() {
+        let trust = |signature: &str, signer: &str| Trust {
+            owner: String::new(),
+            signature: signature.into(),
+            signer: signer.into(),
+        };
+        assert_eq!(trust("Valid", "Example Corp").signature_text(), "valid, signed by Example Corp");
+        assert_eq!(trust("NotSigned", "").signature_text(), "not signed");
+        assert!(trust("UnknownError", "").signature_text().starts_with("none"));
+        assert!(trust("HashMismatch", "Example Corp").signature_text().starts_with("INVALID"));
+        assert_eq!(trust("", "").signature_text(), "unknown");
     }
 
     #[test]

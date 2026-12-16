@@ -228,8 +228,16 @@ fn owner_and_signature_come_back_from_windows() {
     let plain = meta::trust(&file).unwrap();
     println!("plain file: {plain:?}");
     assert!(!plain.owner.is_empty());
-    assert_eq!(plain.signature, "NotSigned");
+    // A text file cannot be signed at all, which Windows reports as
+    // UnknownError; a script can be signed, and this one is not.
+    assert_eq!(plain.signature, "UnknownError");
     assert!(plain.signer.is_empty());
+    let script = root.join("unsigned.ps1");
+    fs::write(&script, b"Write-Output 1\r\n").unwrap();
+    let unsigned = meta::trust(&script).unwrap();
+    println!("unsigned script: {unsigned:?}");
+    assert_eq!(unsigned.signature, "NotSigned");
+    assert_eq!(unsigned.signature_text(), "not signed");
 
     // A folder has an owner; the signature does not apply.
     let folder = meta::trust(&root).unwrap();
@@ -245,10 +253,11 @@ fn owner_and_signature_come_back_from_windows() {
     assert!(signed.signer.contains("Microsoft"), "{signed:?}");
 
     // A name with quotes and a dollar sign is data, not a command.
-    let odd = root.join("it's $(Get-Date) `odd`.txt");
-    fs::write(&odd, b"x").unwrap();
+    let odd = root.join("it's $(Get-Date) `odd`.ps1");
+    fs::write(&odd, b"Write-Output 1\r\n").unwrap();
     let tricky = meta::trust(&odd).unwrap();
     println!("odd name: {tricky:?}");
+    assert!(!tricky.owner.is_empty());
     assert_eq!(tricky.signature, "NotSigned");
     fs::remove_dir_all(&root).unwrap();
 }
