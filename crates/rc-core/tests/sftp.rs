@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rc_core::location::{Location, RemoteKey, Scheme};
 use rc_core::ops::{Control, OnExist};
 use rc_core::sftp::{self, Answers, Outcome};
-use rc_core::vfs::{self, At, Fs, LocalFs};
+use rc_core::vfs::{self, At, LocalFs};
 use rc_core::{read_dir, Nav, Pane};
 
 #[test]
@@ -25,7 +25,7 @@ fn sign_in_browse_and_transfer() {
     let _ = fs::remove_dir_all(&ssh_dir);
     fs::create_dir_all(&ssh_dir).unwrap();
     std::env::set_var("RCMD_SSH_DIR", &ssh_dir);
-    let password = |text: &str| Answers { trust_host: false, password: Some(text.into()) };
+    let password = |text: &str| Answers { password: Some(text.into()), ..Answers::default() };
 
     // First contact: the server is not known, and nothing is written.
     let first = sftp::connect(&key, &Answers::default());
@@ -36,7 +36,7 @@ fn sign_in_browse_and_transfer() {
     assert!(sftp::connected(&key).is_none());
 
     // After a yes the key is remembered. No client key yet, so a password.
-    let trusted = sftp::connect(&key, &Answers { trust_host: true, password: None });
+    let trusted = sftp::connect(&key, &Answers { trust_host: true, ..Answers::default() });
     assert_eq!(trusted, Outcome::NeedPassword);
     let known = fs::read_to_string(ssh_dir.join("known_hosts")).unwrap();
     println!("known_hosts: {}", known.trim().chars().take(60).collect::<String>());
@@ -151,7 +151,7 @@ fn sign_in_browse_and_transfer() {
     let other = fs::read_to_string(work.join("other_host_key.pub")).unwrap();
     let forged = format!("[127.0.0.1]:{port} {}\n", other.trim());
     fs::write(ssh_dir.join("known_hosts"), &forged).unwrap();
-    let changed = sftp::connect(&key, &Answers { trust_host: true, password: Some("secret-pass".into()) });
+    let changed = sftp::connect(&key, &Answers { trust_host: true, password: Some("secret-pass".into()), ..Answers::default() });
     println!("changed key: {changed:?}");
     assert!(matches!(changed, Outcome::HostChanged { .. }), "{changed:?}");
     assert!(sftp::connected(&key).is_none());

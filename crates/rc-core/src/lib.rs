@@ -15,6 +15,8 @@ pub mod search;
 #[cfg(windows)]
 pub mod shares;
 pub mod state;
+pub mod ftp;
+pub mod remote;
 pub mod sftp;
 pub mod vfs;
 pub mod view;

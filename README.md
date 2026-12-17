@@ -40,7 +40,7 @@ on the first run.
 | Enter | Enter the selected folder, browse a `.zip`, or open the file with its default program |
 | Backspace | Parent folder, cursor lands on the folder you left |
 | Alt+Left, Alt+Right | Back and forward through the folders this pane visited |
-| Ctrl+G | Go to a typed path or server (`sftp://user@host/path`). Accepts `\\server\share`, `\\server`, `~`, `%VAR%`, relative paths and quoted paths. A file path goes to its folder with the cursor on the file |
+| Ctrl+G | Go to a typed path or server (`sftp://`, `ftps://` or `ftp://user@host/path`). Accepts `\\server\share`, `\\server`, `~`, `%VAR%`, relative paths and quoted paths. A file path goes to its folder with the cursor on the file |
 | Ctrl+D | Bookmarks: Enter goes there, `a` adds the current folder, `d` removes |
 | typing | Filter the pane to names that contain the text. Backspace edits it, Esc clears it |
 | Insert, Space | Mark or unmark the entry and step down (Space only while no filter is typed). Space on a folder also calculates its size |
@@ -105,7 +105,7 @@ Alt+H), and Backspace at the top of a share goes back to that list. A
 delete on a share has no recycle bin, so Windows asks before it deletes
 for good.
 
-## Servers (SFTP)
+## Servers (SFTP, FTPS, FTP)
 
 Press Ctrl+G and type `sftp://user@host/path`. Leave out the user for your
 own user name, add `:port` after the host for a port other than 22, and
@@ -139,6 +139,27 @@ On a server:
 
 The SSH code is libssh2 built against OpenSSL on every system, so key
 files in the current OpenSSH format and ed25519 keys work on Windows too.
+
+### FTPS and FTP
+
+`ftps://user@host/path` and `ftp://user@host/path` work the same way in a
+pane, with the default port 21.
+
+- **`ftps://`** switches the connection to TLS before the password is sent
+  (explicit FTPS) and encrypts file transfers too. The server's
+  certificate must be valid for the host name and come from an authority
+  Windows trusts. For a private authority, put its certificate in a PEM
+  file and name that file in `RCMD_FTPS_CA_FILE`. There is no "connect
+  anyway" for a bad certificate.
+- **`ftp://`** encrypts nothing. rcmd says so and asks before every
+  connection, because the password and the files can be read and changed
+  on the way.
+- The password is asked for at each sign in and never saved. The user
+  `anonymous` is signed in without a prompt.
+- One FTP connection moves one file at a time. A copy from one folder to
+  another on the same FTP server is refused (a move works, as it is a
+  rename), and a pane on that server waits while a transfer runs.
+- Implicit FTPS (the old port 990 style) is not supported.
 
 `RCMD_SSH_DIR` points rcmd at another folder than `~/.ssh` for keys and
 `known_hosts`.

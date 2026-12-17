@@ -25,7 +25,7 @@ use rc_core::ops::{self, Control, OnExist};
 use rc_core::state::{self, PaneState, State};
 use rc_core::location::{local_user, Location, RemoteKey};
 use rc_core::search::{self, Found};
-use rc_core::sftp::{self, Answers, Outcome as SignIn};
+use rc_core::remote::{self, Answers, Outcome as SignIn};
 use rc_core::vfs;
 use rc_core::{drives, read_dir, Entry, Nav, Pane, Request, Sort, SortKey};
 
@@ -108,6 +108,8 @@ enum Dialog {
     Archive(Box<ArchiveView>),
     /// First contact with a server: show its key fingerprint and ask.
     TrustHost { visit: Visit, fingerprint: String },
+    /// Plain FTP: nothing is encrypted. Ask before every connection.
+    PlainFtp { visit: Visit },
     /// Ask for the password of the account on the server. Not echoed.
     Password { visit: Visit, value: String },
     /// Something the user has to read. Any key closes it.
@@ -190,7 +192,7 @@ struct Visit {
 
 /// True for the address of a place on a server.
 fn is_remote(path: &Path) -> bool {
-    path.to_string_lossy().to_lowercase().starts_with("sftp://")
+    rc_core::location::is_remote_text(&path.to_string_lossy())
 }
 
 enum InputAction {
@@ -329,7 +331,7 @@ impl App {
             request.select = select;
         }
         match Location::parse(&request.dir, &local_user()) {
-            Some(Location::Remote { key, path }) if sftp::connected(&key).is_none() || path.is_empty() => {
+            Some(Location::Remote { key, path }) if remote::connected(&key).is_none() || path.is_empty() => {
                 // Sign in first (or find out where the server starts us);
                 // the visit continues when that is done.
                 let visit = Visit { index, key, path, select: request.select, answers: Answers::default() };
@@ -359,11 +361,11 @@ impl App {
     fn sign_in(&mut self, visit: Visit) {
         self.status = format!("Connecting to {}...", visit.key.url());
         self.spawn_background(move || {
-            let outcome = match sftp::connected(&visit.key) {
+            let outcome = match remote::connected(&visit.key) {
                 Some(_) => SignIn::Connected,
-                None => sftp::connect(&visit.key, &visit.answers),
+                None => remote::connect(&visit.key, &visit.answers),
             };
-            let home = sftp::connected(&visit.key).and_then(|fs| fs.home().ok());
+            let home = remote::connected(&visit.key).and_then(|fs| fs.home().ok());
             Bg::SignedIn { visit, outcome, home }
         });
     }
@@ -381,6 +383,7 @@ impl App {
             SignIn::UnknownHost { fingerprint } => {
                 self.dialog = Dialog::TrustHost { visit, fingerprint };
             }
+            SignIn::PlainText => self.dialog = Dialog::PlainFtp { visit },
             SignIn::NeedPassword => self.dialog = Dialog::Password { visit, value: String::new() },
             SignIn::HostChanged { fingerprint } => {
                 self.dialog = Dialog::Message {
@@ -402,12 +405,17 @@ impl App {
 
     fn on_trust_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('y') => {
-                if let Dialog::TrustHost { mut visit, .. } = std::mem::replace(&mut self.dialog, Dialog::None) {
+            KeyCode::Char('y') => match std::mem::replace(&mut self.dialog, Dialog::None) {
+                Dialog::TrustHost { mut visit, .. } => {
                     visit.answers.trust_host = true;
                     self.sign_in(visit);
                 }
-            }
+                Dialog::PlainFtp { mut visit } => {
+                    visit.answers.accept_plain = true;
+                    self.sign_in(visit);
+                }
+                _ => {}
+            },
             KeyCode::Esc | KeyCode::Char('n') => self.dialog = Dialog::None,
             _ => {}
         }
@@ -520,7 +528,7 @@ impl App {
             Dialog::Properties(_) => self.on_properties_key(key),
             Dialog::Results { .. } => self.on_results_key(key),
             Dialog::Archive(_) => self.on_archive_key(key),
-            Dialog::TrustHost { .. } => self.on_trust_key(key),
+            Dialog::TrustHost { .. } | Dialog::PlainFtp { .. } => self.on_trust_key(key),
             Dialog::Password { .. } => self.on_password_key(key),
             Dialog::Message { .. } => self.dialog = Dialog::None,
             Dialog::CopyPath { .. } => self.on_copy_path_key(key),
@@ -821,7 +829,7 @@ impl App {
             Action::GoTo => {
                 // Start from the current path so it can be edited.
                 self.dialog = Dialog::Input {
-                    title: "Go to (path, \\\\server\\share, ~ or %VAR%)".into(),
+                    title: "Go to (path, \\\\server\\share, sftp://, ftps://, ~ or %VAR%)".into(),
                     value: pane.cwd.display().to_string(),
                     action: InputAction::GoTo,
                 };
@@ -1413,6 +1421,18 @@ impl App {
                 );
                 draw_box(frame, main, "Unknown server", &text);
             }
+            Dialog::PlainFtp { visit } => {
+                let text = format!(
+                    "{} uses plain FTP.\n\n\
+                     Your password and every file will travel unencrypted and can be\n\
+                     read or changed by anyone on the way. Use ftps:// or sftp:// if\n\
+                     the server offers it.\n\n\
+                     y  connect anyway\n\
+                     n  do not connect",
+                    visit.key.url()
+                );
+                draw_box(frame, main, "NOT ENCRYPTED", &text);
+            }
             Dialog::Password { visit, value } => {
                 let text = format!(
                     "{}_\n\nNot saved anywhere. Enter signs in, Esc cancels",
@@ -1646,7 +1666,7 @@ F3            view file            F4 in the viewer: text or hex
 Alt+C         compare the two files under the cursors
 Alt+D         mark what differs between the two panes
 Alt+F7/Ctrl+F find by name below this folder
-Ctrl+G        also takes sftp://user@host/path to open a server
+Ctrl+G        also takes sftp://, ftps:// or ftp://user@host/path
 Ctrl+G        go to a typed path, also \\\\server\\share or \\\\server
 Ctrl+O        run a command in this folder
 Enter on a .zip browses it; F5 there unpacks to the other pane

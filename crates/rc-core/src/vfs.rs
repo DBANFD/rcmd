@@ -21,14 +21,45 @@ pub struct Listed {
     pub modified: Option<SystemTime>,
 }
 
+/// An open file being read. `finish` reports whether the place agrees the
+/// whole file was sent, which for FTP is only known at the end.
+pub trait Source: Read + Send {
+    fn finish(self: Box<Self>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An open file being written. `finish` must be called; it flushes and
+/// reports whether the place accepted the whole file.
+pub trait Sink: Write + Send {
+    fn finish(self: Box<Self>) -> io::Result<()>;
+}
+
+impl Source for std::fs::File {}
+
+impl Sink for std::fs::File {
+    fn finish(mut self: Box<Self>) -> io::Result<()> {
+        self.flush()
+    }
+}
+
 /// A place that holds files. Paths are text in the form that place uses.
 pub trait Fs: Send + Sync {
     fn list(&self, dir: &str) -> io::Result<Vec<Listed>>;
     /// None when nothing is at `path`.
     fn stat(&self, path: &str) -> io::Result<Option<Listed>>;
-    fn read(&self, path: &str) -> io::Result<Box<dyn Read + Send>>;
+    fn read(&self, path: &str) -> io::Result<Box<dyn Source>>;
     /// Create the file, or empty it when it exists.
-    fn write(&self, path: &str) -> io::Result<Box<dyn Write + Send>>;
+    fn write(&self, path: &str) -> io::Result<Box<dyn Sink>>;
+    /// The folder a visit starts in when the address names none.
+    fn home(&self) -> io::Result<String> {
+        Ok("/".into())
+    }
+    /// True when the place can only move one file at a time, so it cannot
+    /// read one of its files while writing another.
+    fn one_stream(&self) -> bool {
+        false
+    }
     fn mkdir(&self, path: &str) -> io::Result<()>;
     fn remove_file(&self, path: &str) -> io::Result<()>;
     /// Remove a folder that is already empty.
@@ -76,11 +107,11 @@ impl Fs for LocalFs {
         }
     }
 
-    fn read(&self, path: &str) -> io::Result<Box<dyn Read + Send>> {
+    fn read(&self, path: &str) -> io::Result<Box<dyn Source>> {
         Ok(Box::new(std::fs::File::open(path)?))
     }
 
-    fn write(&self, path: &str) -> io::Result<Box<dyn Write + Send>> {
+    fn write(&self, path: &str) -> io::Result<Box<dyn Sink>> {
         Ok(Box::new(std::fs::File::create(path)?))
     }
 
@@ -166,6 +197,12 @@ pub fn copy_one(from: At, to: At, on_exist: OnExist, control: &Control) -> io::R
         .stat(from.path)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} is gone", from.path)))?;
     if from.fs.same_place(to.fs) {
+        if from.fs.one_stream() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "an FTP server cannot copy between two of its own folders; move works, or copy by way of this computer",
+            ));
+        }
         if from.path == to.path {
             return Err(invalid("source and destination are the same"));
         }
@@ -248,7 +285,10 @@ fn copy_tree(from: At, source: &Listed, to: At, merge: bool, control: &Control) 
         }
         writer.write_all(&buffer[..read])?;
     }
-    writer.flush()?;
+    // Both ends confirm, so a transfer cut short is an error, not a
+    // short file.
+    reader.finish()?;
+    writer.finish()?;
     control.note_file_done();
     Ok(())
 }
@@ -315,7 +355,7 @@ pub fn open(path: &Path) -> io::Result<(Arc<dyn Fs>, String)> {
     match Location::parse(path, &local_user()) {
         Some(Location::Local(local)) => Ok((Arc::new(LocalFs), local.to_string_lossy().into_owned())),
         Some(Location::Remote { key, path }) => {
-            let fs = crate::sftp::connected(&key).ok_or_else(|| {
+            let fs = crate::remote::connected(&key).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotConnected,
                     format!("not connected to {}; open it in a pane first", key.url()),
@@ -389,7 +429,13 @@ pub fn read_start(path: &Path, cap: usize) -> io::Result<(Vec<u8>, u64)> {
     let (fs, path) = open(path)?;
     let total = fs.stat(&path)?.map_or(0, |found| found.size);
     let mut bytes = Vec::new();
-    fs.read(&path)?.take(cap as u64).read_to_end(&mut bytes)?;
+    let mut reader = fs.read(&path)?;
+    (&mut reader).take(cap as u64).read_to_end(&mut bytes)?;
+    // Only a file that was read to its end can be confirmed; a larger
+    // one is simply dropped part way.
+    if (bytes.len() as u64) >= total {
+        reader.finish()?;
+    }
     Ok((bytes, total))
 }
 

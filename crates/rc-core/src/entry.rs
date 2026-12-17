@@ -27,7 +27,7 @@ pub fn read_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     use crate::location::{local_user, Location};
     match Location::parse(dir, &local_user()) {
         Some(Location::Remote { key, path }) => {
-            return crate::sftp::list_entries(&key, &path, show_hidden);
+            return crate::remote::list_entries(&key, &path, show_hidden);
         }
         None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a valid server address")),
         Some(Location::Local(_)) => {}

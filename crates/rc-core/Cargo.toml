@@ -12,6 +12,8 @@ ssh2 = { version = "0.9.7", features = ["openssl-on-win32", "vendored-openssl"] 
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_NetManagement", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dependencies]
+native-tls = "0.2.18"
 sha2 = "0.11.3"
 ssh2 = "0.9.7"
+suppaftp = { version = "13.1.0", features = ["native-tls"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

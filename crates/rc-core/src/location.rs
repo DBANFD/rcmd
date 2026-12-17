@@ -40,7 +40,7 @@ pub fn resolve_typed(
     let path = Path::new(&text);
     // `\\server` is not absolute as far as the path rules go, but it is a
     // place of its own and must not be glued onto the current folder.
-    let remote = text.to_lowercase().starts_with("sftp://");
+    let remote = is_remote_text(&text);
     if path.is_absolute() || remote || unc_server(&text).is_some() {
         Some(path.to_path_buf())
     } else {
@@ -113,18 +113,42 @@ pub fn unc_share_parent(path: &str) -> Option<(String, &str)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scheme {
     Sftp,
+    /// FTP over TLS, asked for with AUTH TLS on the normal FTP port.
+    Ftps,
+    /// FTP with nothing encrypted.
+    Ftp,
+}
+
+/// Every scheme, for recognising an address.
+const SCHEMES: [Scheme; 3] = [Scheme::Sftp, Scheme::Ftps, Scheme::Ftp];
+
+/// True when `text` is the address of a place on a server.
+pub fn is_remote_text(text: &str) -> bool {
+    scheme_of(text).is_some()
+}
+
+/// The scheme `text` starts with and the rest after `://`.
+fn scheme_of(text: &str) -> Option<(Scheme, &str)> {
+    SCHEMES.into_iter().find_map(|scheme| {
+        let prefix = format!("{}://", scheme.name());
+        let head = text.get(..prefix.len())?;
+        head.eq_ignore_ascii_case(&prefix).then(|| (scheme, &text[prefix.len()..]))
+    })
 }
 
 impl Scheme {
     pub fn name(self) -> &'static str {
         match self {
             Scheme::Sftp => "sftp",
+            Scheme::Ftps => "ftps",
+            Scheme::Ftp => "ftp",
         }
     }
 
     pub fn default_port(self) -> u16 {
         match self {
             Scheme::Sftp => 22,
+            Scheme::Ftps | Scheme::Ftp => 21,
         }
     }
 }
@@ -171,8 +195,7 @@ impl Location {
     /// bad port) is None.
     pub fn parse(path: &Path, default_user: &str) -> Option<Location> {
         let text = path.to_string_lossy();
-        let lower = text.to_lowercase();
-        let Some(rest) = lower.strip_prefix("sftp://").map(|_| &text[7..]) else {
+        let Some((scheme, rest)) = scheme_of(&text) else {
             return Some(Location::Local(path.to_path_buf()));
         };
         // A path that went through Windows path code may carry backslashes.
@@ -188,13 +211,13 @@ impl Location {
         };
         let (host, port) = match host_port.rsplit_once(':') {
             Some((host, port)) => (host, port.parse().ok()?),
-            None => (host_port, Scheme::Sftp.default_port()),
+            None => (host_port, scheme.default_port()),
         };
         if host.is_empty() || user.is_empty() {
             return None;
         }
         Some(Location::Remote {
-            key: RemoteKey { scheme: Scheme::Sftp, user, host: host.to_lowercase(), port },
+            key: RemoteKey { scheme, user, host: host.to_lowercase(), port },
             path: clean_remote_path(remote_path),
         })
     }
@@ -353,6 +376,15 @@ mod tests {
         assert_eq!(top.name(), None);
         assert_eq!(top.join("x").to_path(), PathBuf::from("sftp://me@nas/x"));
         assert_eq!(a.join("c d").to_path(), PathBuf::from("sftp://me@nas/a/c d"));
+        // FTP addresses, with their own default port.
+        let Some(Location::Remote { key, path }) = parse("FTPS://files.example.com/pub") else {
+            panic!("not remote");
+        };
+        assert_eq!((key.scheme, key.port, path.as_str()), (Scheme::Ftps, 21, "/pub"));
+        assert_eq!(key.url(), "ftps://me@files.example.com");
+        assert_eq!(parse("ftp://anonymous@old.example.com:2121").unwrap().to_path(), PathBuf::from("ftp://anonymous@old.example.com:2121"));
+        assert!(is_remote_text("ftp://x") && is_remote_text("Sftp://x") && !is_remote_text("ftpx://x"));
+        assert!(!is_remote_text("C:\\ftp") && !is_remote_text("ftp:/x"));
         // What comes out can be read back in.
         assert_eq!(parse(&deep.to_path().to_string_lossy()), Some(deep));
     }

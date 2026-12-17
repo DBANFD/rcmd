@@ -43,12 +43,16 @@ jobs:
         run: cargo build --locked --all-targets
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
-      # A throwaway SFTP server for the integration test in rc-core.
-      - name: Start SFTP test server (Linux)
+      # Throwaway SFTP and FTP servers for the integration tests in rc-core.
+      - name: Start test servers (Linux)
         if: runner.os == 'Linux'
         run: |
-          python3 -m pip install --quiet asyncssh
-          mkdir -p "$RUNNER_TEMP/sftp"
+          python3 -m pip install --quiet asyncssh pyftpdlib pyopenssl cryptography
+          mkdir -p "$RUNNER_TEMP/sftp" "$RUNNER_TEMP/ftp"
+          nohup python3 crates/rc-core/tests/support/ftp_server.py 2121 "$RUNNER_TEMP/ftp" > "$RUNNER_TEMP/ftp/server.log" 2>&1 &
+          for i in $(seq 1 60); do grep -q READY "$RUNNER_TEMP/ftp/server.log" && break; sleep 1; done
+          echo "RCMD_TEST_FTP_PORT=2121" >> "$GITHUB_ENV"
+          echo "RCMD_TEST_FTP_WORK=$RUNNER_TEMP/ftp" >> "$GITHUB_ENV"
           nohup python3 crates/rc-core/tests/support/sftp_server.py 2299 "$RUNNER_TEMP/sftp" > "$RUNNER_TEMP/sftp/server.log" 2>&1 &
           for i in $(seq 1 60); do grep -q READY "$RUNNER_TEMP/sftp/server.log" && break; sleep 1; done
           cat "$RUNNER_TEMP/sftp/server.log"
@@ -62,9 +66,17 @@ jobs:
       - name: Test (Windows)
         if: runner.os == 'Windows'
         run: |
-          python -m pip install --quiet asyncssh
+          python -m pip install --quiet asyncssh pyftpdlib pyopenssl cryptography
           $work = Join-Path $env:RUNNER_TEMP "sftp"
-          New-Item -ItemType Directory -Force $work | Out-Null
+          $ftp = Join-Path $env:RUNNER_TEMP "ftp"
+          New-Item -ItemType Directory -Force $work, $ftp | Out-Null
+          $ftpServer = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList "crates/rc-core/tests/support/ftp_server.py", "2121", $ftp -RedirectStandardOutput "$ftp\server.log" -RedirectStandardError "$ftp\server.err"
+          for ($i = 0; $i -lt 60; $i++) {
+            if (Select-String -Quiet -Pattern READY -Path "$ftp\server.log" -ErrorAction SilentlyContinue) { break }
+            Start-Sleep 1
+          }
+          $env:RCMD_TEST_FTP_PORT = "2121"
+          $env:RCMD_TEST_FTP_WORK = $ftp
           $server = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList "crates/rc-core/tests/support/sftp_server.py", "2299", $work -RedirectStandardOutput "$work\server.log" -RedirectStandardError "$work\server.err"
           for ($i = 0; $i -lt 60; $i++) {
             if (Select-String -Quiet -Pattern READY -Path "$work\server.log" -ErrorAction SilentlyContinue) { break }
@@ -75,7 +87,7 @@ jobs:
           $env:RCMD_TEST_SFTP_WORK = $work
           cargo test --locked -- --nocapture
           $code = $LASTEXITCODE
-          Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+          Stop-Process -Id $server.Id, $ftpServer.Id -Force -ErrorAction SilentlyContinue
           exit $code
       - name: Release build
         if: runner.os == 'Windows'

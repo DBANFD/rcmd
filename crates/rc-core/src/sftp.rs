@@ -6,18 +6,16 @@
 //! one connection attempt they were typed for and are never written
 //! anywhere.
 
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use ssh2::{CheckResult, ErrorCode, HashType, KnownHostFileKind, Session};
 
-use crate::entry::{sort_entries, Entry, Sort};
 use crate::location::{join_remote, RemoteKey};
-use crate::vfs::{Fs, Listed};
+use crate::vfs::{Fs, Listed, Sink, Source};
 
 /// How long to wait for a server to answer.
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -27,27 +25,7 @@ const NO_SUCH_FILE: i32 = 2;
 const LINK_BITS: u32 = 0o120000;
 const TYPE_BITS: u32 = 0o170000;
 
-/// What the person at the keyboard has agreed to or typed so far.
-#[derive(Default, Clone)]
-pub struct Answers {
-    /// Yes to "this server is not known yet, trust its key?".
-    pub trust_host: bool,
-    pub password: Option<String>,
-}
-
-/// How a connection attempt ended.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Connected,
-    /// First contact with this server. Show the fingerprint and ask.
-    UnknownHost { fingerprint: String },
-    /// The server's key differs from the one on record. Never continue:
-    /// this is what an attacker in the middle looks like.
-    HostChanged { fingerprint: String },
-    /// No key was accepted; the server takes passwords.
-    NeedPassword,
-    Failed(String),
-}
+pub use crate::remote::{connected, disconnect, Answers, Outcome};
 
 /// The folder with keys and `known_hosts`: `~/.ssh`, or the folder named
 /// in `RCMD_SSH_DIR`.
@@ -57,29 +35,6 @@ pub fn ssh_dir() -> Option<PathBuf> {
     }
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
     Some(PathBuf::from(home).join(".ssh"))
-}
-
-type Pool = Mutex<HashMap<RemoteKey, Arc<SftpFs>>>;
-
-fn pool() -> &'static Pool {
-    static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(Pool::default)
-}
-
-/// The open connection for `key`, if there is one.
-pub fn connected(key: &RemoteKey) -> Option<Arc<SftpFs>> {
-    pool().lock().ok()?.get(key).cloned()
-}
-
-/// Forget the connection, so the next visit signs in again.
-pub fn disconnect(key: &RemoteKey) {
-    if let Ok(mut open) = pool().lock() {
-        open.remove(key);
-    }
-}
-
-fn not_connected(key: &RemoteKey) -> io::Error {
-    io::Error::new(io::ErrorKind::NotConnected, format!("not connected to {}", key.url()))
 }
 
 /// Connect and sign in. On success the connection is kept for `connected`.
@@ -140,10 +95,7 @@ fn try_connect(key: &RemoteKey, answers: &Answers) -> io::Result<Outcome> {
     }
 
     let sftp = session.sftp()?;
-    let fs = Arc::new(SftpFs { key: key.clone(), sftp, _session: session });
-    if let Ok(mut open) = pool().lock() {
-        open.insert(key.clone(), fs);
-    }
+    crate::remote::keep(key, Arc::new(SftpFs { key: key.clone(), sftp, _session: session }));
     Ok(Outcome::Connected)
 }
 
@@ -210,12 +162,6 @@ pub struct SftpFs {
 }
 
 impl SftpFs {
-    /// The folder the server puts this user in at sign in.
-    pub fn home(&self) -> io::Result<String> {
-        let home = self.sftp.realpath(Path::new("."))?;
-        Ok(home.to_string_lossy().replace('\\', "/"))
-    }
-
     fn listed(&self, path: &str, name: String, stat: &ssh2::FileStat) -> Listed {
         let is_link = stat.perm.is_some_and(|mode| mode & TYPE_BITS == LINK_BITS);
         // For a link, ask what it points at so a link to a folder can be
@@ -259,12 +205,18 @@ impl Fs for SftpFs {
         }
     }
 
-    fn read(&self, path: &str) -> io::Result<Box<dyn Read + Send>> {
-        Ok(Box::new(self.sftp.open(Path::new(path))?))
+    fn read(&self, path: &str) -> io::Result<Box<dyn Source>> {
+        Ok(Box::new(Remote(self.sftp.open(Path::new(path))?)))
     }
 
-    fn write(&self, path: &str) -> io::Result<Box<dyn Write + Send>> {
-        Ok(Box::new(self.sftp.create(Path::new(path))?))
+    fn write(&self, path: &str) -> io::Result<Box<dyn Sink>> {
+        Ok(Box::new(Remote(self.sftp.create(Path::new(path))?)))
+    }
+
+    /// The folder the server puts this user in at sign in.
+    fn home(&self) -> io::Result<String> {
+        let home = self.sftp.realpath(Path::new("."))?;
+        Ok(home.to_string_lossy().replace('\\', "/"))
     }
 
     fn mkdir(&self, path: &str) -> io::Result<()> {
@@ -292,32 +244,33 @@ impl Fs for SftpFs {
     }
 }
 
-/// The content of a remote folder as pane entries. An empty `path` means
-/// the folder the server starts the user in.
-pub fn list_entries(key: &RemoteKey, path: &str, show_hidden: bool) -> io::Result<Vec<Entry>> {
-    let fs = connected(key).ok_or_else(|| not_connected(key))?;
-    let dir = if path.is_empty() { fs.home()? } else { path.to_string() };
-    let listed = fs.list(&dir).inspect_err(|err| {
-        // A broken connection is dropped so the next visit signs in again.
-        if err.kind() != io::ErrorKind::NotFound && err.kind() != io::ErrorKind::PermissionDenied {
-            disconnect(key);
-        }
-    })?;
-    let mut entries: Vec<Entry> = listed
-        .into_iter()
-        .filter(|item| show_hidden || !item.name.starts_with('.'))
-        .map(|item| Entry {
-            path: PathBuf::from(format!("{}{}", key.url(), join_remote(&dir, &item.name))),
-            hidden: item.name.starts_with('.'),
-            name: item.name,
-            is_dir: item.is_dir,
-            is_symlink: item.is_link,
-            size: item.size,
-            modified: item.modified,
-        })
-        .collect();
-    sort_entries(&mut entries, Sort::default());
-    Ok(entries)
+/// An open file on the server.
+struct Remote(ssh2::File);
+
+impl Read for Remote {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Write for Remote {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Source for Remote {}
+
+impl Sink for Remote {
+    fn finish(mut self: Box<Self>) -> io::Result<()> {
+        self.0.flush()?;
+        // Closing is where a server reports a write it could not keep.
+        Ok(self.0.close()?)
+    }
 }
 
 #[cfg(test)]
