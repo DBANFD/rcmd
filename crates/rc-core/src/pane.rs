@@ -108,20 +108,22 @@ impl Pane {
                 let entry = self.selected_entry().filter(|e| e.is_dir)?;
                 (entry.path.clone(), Kind::Visit, None)
             }
-            Nav::Up => match self.cwd.parent() {
-                Some(parent) => {
-                    let parent = parent.to_path_buf();
-                    let select = leaving(&parent);
-                    (parent, Kind::Visit, select)
+            Nav::Up => {
+                let here = self.cwd.to_string_lossy();
+                if crate::location::unc_server(&here).is_some() {
+                    // Nothing is above a server.
+                    return None;
                 }
                 // The top of a network share has no parent folder, but
                 // the server with its list of shares is one step up.
-                None => {
-                    let here = self.cwd.to_string_lossy();
-                    let (server, share) = crate::location::unc_share_parent(&here)?;
+                if let Some((server, share)) = crate::location::unc_share_parent(&here) {
                     (PathBuf::from(server), Kind::Visit, Some(share.to_string()))
+                } else {
+                    let parent = self.cwd.parent()?.to_path_buf();
+                    let select = leaving(&parent);
+                    (parent, Kind::Visit, select)
                 }
-            },
+            }
             Nav::Back => {
                 let index = self.history_pos.checked_sub(1)?;
                 let dir = self.history[index].clone();
