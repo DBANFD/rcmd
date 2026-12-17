@@ -28,6 +28,17 @@ jobs:
           rustup default stable
           rustup component add clippy
           rustc --version
+      # OpenSSL is built from source for the SFTP code on Windows, which
+      # takes about ten minutes. The cache keeps that to the first run
+      # after a dependency change.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
       - name: Build
         run: cargo build --locked --all-targets
       - name: Lint

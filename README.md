@@ -137,6 +137,9 @@ On a server:
   folder sizes, opening files with a local program, and reading
   `~/.ssh/config`.
 
+The SSH code is libssh2 built against OpenSSL on every system, so key
+files in the current OpenSSH format and ed25519 keys work on Windows too.
+
 `RCMD_SSH_DIR` points rcmd at another folder than `~/.ssh` for keys and
 `known_hosts`.
 
