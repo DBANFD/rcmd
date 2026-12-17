@@ -230,6 +230,7 @@ struct Job {
     retry: Option<Transfer>,
     control: Arc<Control>,
     handle: JoinHandle<io::Result<()>>,
+    started: Instant,
 }
 
 impl App {
@@ -1194,11 +1195,16 @@ impl App {
             1 => format!("{verb} to {}", target.display()),
             count => format!("{verb} {count} items to {}", target.display()),
         };
-        self.start_job(label, JobKind::Transfer, move |control| match (sources.as_slice(), moving) {
-            ([src], false) => ops::copy_to(src, &target, on_exist, control),
-            ([src], true) => ops::move_to(src, &target, on_exist, control),
-            (many, false) => ops::copy_many(many, &target, on_exist, control),
-            (many, true) => ops::move_many(many, &target, on_exist, control),
+        self.start_job(label, JobKind::Transfer, move |control| {
+            // Count first, so the progress bar has something to measure
+            // against. A move on one drive is a rename and stays at zero.
+            control.set_bytes_total(ops::total_size(&sources, control));
+            match (sources.as_slice(), moving) {
+                ([src], false) => ops::copy_to(src, &target, on_exist, control),
+                ([src], true) => ops::move_to(src, &target, on_exist, control),
+                (many, false) => ops::copy_many(many, &target, on_exist, control),
+                (many, true) => ops::move_many(many, &target, on_exist, control),
+            }
         });
         self.panes[self.active].clear_marks();
     }
@@ -1233,7 +1239,7 @@ impl App {
         let control = Arc::new(Control::default());
         let worker = Arc::clone(&control);
         let handle = thread::spawn(move || work(&worker));
-        self.job = Some(Job { label, kind, retry: None, control, handle });
+        self.job = Some(Job { label, kind, retry: None, control, handle, started: Instant::now() });
     }
 
     fn finish_job_if_done(&mut self) {
@@ -1344,7 +1350,8 @@ impl App {
         if let Some(job) = &self.job {
             let text = match job.kind {
                 JobKind::Transfer => format!(
-                    "{} files done\n{}\n\nEsc cancels",
+                    "{}{} files done\n{}\n\nEsc cancels",
+                    progress_lines(job.control.bytes(), job.started.elapsed()),
                     job.control.files_done(),
                     job.control.current()
                 ),
@@ -1819,6 +1826,38 @@ fn run_command(command: &str, dir: &Path) {
     let _ = io::stdin().read_line(&mut String::new());
 }
 
+/// The bar, percentage, amounts, speed and time left for a running copy.
+/// Empty until the total is known, or when nothing is measured in bytes.
+fn progress_lines((done, total): (u64, u64), elapsed: Duration) -> String {
+    const WIDTH: usize = 40;
+    if total == 0 {
+        return String::new();
+    }
+    let done = done.min(total);
+    let filled = (done as u128 * WIDTH as u128 / total as u128) as usize;
+    let bar = format!("{}{}", "\u{2588}".repeat(filled), "\u{2591}".repeat(WIDTH - filled));
+    let percent = done as u128 * 100 / total as u128;
+    let mut line = format!("{bar} {percent:>3}%\n{} of {}", human_size(done), human_size(total));
+    let seconds = elapsed.as_secs_f64();
+    // Wait a moment before quoting a speed; the first second is noise.
+    if seconds >= 1.0 && done > 0 {
+        let speed = done as f64 / seconds;
+        let left = ((total - done) as f64 / speed).ceil() as u64;
+        line.push_str(&format!(", {}/s, about {} left", human_size(speed as u64), human_time(left)));
+    }
+    line.push('\n');
+    line
+}
+
+/// Seconds as "45 s", "3 min 20 s" or "2 h 05 min".
+fn human_time(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min {:02} s", seconds / 60, seconds % 60),
+        _ => format!("{} h {:02} min", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
 /// The character a key press types, if it types one. Shift is fine, and
 /// so is Ctrl together with Alt, which is how Windows reports AltGr (needed
 /// for backslash and others on a Swedish keyboard). Ctrl or Alt alone is a
@@ -1947,6 +1986,29 @@ mod tests {
         let written = std::fs::read_to_string(dir.join("made.txt")).unwrap();
         assert!(written.contains("two words"), "{written:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_progress_bar_fills_with_the_bytes_done() {
+        use super::{human_time, progress_lines};
+        use std::time::Duration;
+        assert_eq!(progress_lines((0, 0), Duration::from_secs(5)), "");
+        let half = progress_lines((512 * 1024, 1024 * 1024), Duration::from_millis(200));
+        let mut lines = half.lines();
+        let bar = lines.next().unwrap();
+        assert_eq!(bar.matches('\u{2588}').count(), 20);
+        assert_eq!(bar.matches('\u{2591}').count(), 20);
+        assert!(bar.ends_with(" 50%"));
+        // Too early for a speed.
+        assert_eq!(lines.next().unwrap(), "512.0 K of 1.0 M");
+
+        let later = progress_lines((30 * 1024 * 1024, 120 * 1024 * 1024), Duration::from_secs(3));
+        assert!(later.contains("30.0 M of 120.0 M, 10.0 M/s, about 9 s left"), "{later}");
+        // More done than counted (files grew meanwhile) still reads 100%.
+        assert!(progress_lines((200, 100), Duration::ZERO).contains("100%"));
+        assert_eq!(human_time(59), "59 s");
+        assert_eq!(human_time(200), "3 min 20 s");
+        assert_eq!(human_time(7500), "2 h 05 min");
     }
 
     #[test]

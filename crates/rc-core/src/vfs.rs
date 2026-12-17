@@ -284,6 +284,7 @@ fn copy_tree(from: At, source: &Listed, to: At, merge: bool, control: &Control) 
             break;
         }
         writer.write_all(&buffer[..read])?;
+        control.add_bytes(read as u64);
     }
     // Both ends confirm, so a transfer cut short is an error, not a
     // short file.
@@ -368,6 +369,35 @@ pub fn open(path: &Path) -> io::Result<(Arc<dyn Fs>, String)> {
     }
 }
 
+/// The size of everything under `path`, for the progress bar. Links to
+/// folders are not counted, as they are not copied.
+pub fn tree_size(fs: &dyn Fs, path: &str, control: &Control) -> u64 {
+    let Ok(Some(found)) = fs.stat(path) else { return 0 };
+    if !found.is_dir {
+        return found.size;
+    }
+    if found.is_link {
+        return 0;
+    }
+    walk_size(fs, path, control)
+}
+
+fn walk_size(fs: &dyn Fs, dir: &str, control: &Control) -> u64 {
+    let Ok(items) = fs.list(dir) else { return 0 };
+    let mut total = 0;
+    for item in items {
+        if control.is_cancelled() {
+            break;
+        }
+        if !item.is_dir {
+            total += item.size;
+        } else if !item.is_link {
+            total += walk_size(fs, &fs.join(dir, &item.name), control);
+        }
+    }
+    total
+}
+
 /// Copy or move pane entries into the folder `dest`, where either side
 /// may be on a server. All sources come from one pane, so one place.
 pub fn transfer(
@@ -382,6 +412,11 @@ pub fn transfer(
     let (dest_fs, dest_path) = open(dest)?;
     let paths = sources.iter().map(|source| open(source).map(|(_, path)| path)).collect::<io::Result<Vec<_>>>()?;
     let dest = At { fs: dest_fs.as_ref(), path: &dest_path };
+    // Count first, so the progress bar has something to measure against.
+    // A move within one server is a rename and copies nothing.
+    if !(moving && src_fs.same_place(dest_fs.as_ref())) {
+        control.set_bytes_total(paths.iter().map(|path| tree_size(src_fs.as_ref(), path, control)).sum());
+    }
     if moving {
         move_into(src_fs.as_ref(), &paths, dest, on_exist, control)
     } else {

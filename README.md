@@ -1,10 +1,18 @@
 # rcmd
 
-A keyboard-driven, dual-pane terminal file manager inspired by Norton Commander.
+A lightweight, keyboard-driven, dual-pane file manager for the Windows
+terminal, in the spirit of Norton Commander.
 
-Written in Rust for Windows, with speed as the first goal. The terminal
-version comes first. A graphical front end can be added later on top of the
-same core library.
+It is one small `rcmd.exe` with nothing to install, which makes it a good fit
+for Windows Server Core and other machines without Explorer, and for anyone
+who would rather stay in the terminal. Besides the usual copy, move and
+delete it shows what Explorer hides (Mark of the Web, alternate data
+streams, signatures, hashes) and opens SFTP, FTPS and FTP servers as panes.
+
+**Status: preview.** It is new and has had little real-world use. Keep
+backups of anything that matters, and please report what breaks.
+
+Written in Rust. Open source under the MIT licence.
 
 ## Layout
 
@@ -84,8 +92,9 @@ When something with the same name is already at the destination, rcmd asks
 before it changes anything: overwrite (folders are merged, files inside are
 replaced), skip the existing items, keep both under a name like
 `report (2).txt`, or cancel. A file is never written over itself. Copy and
-move run on a worker thread with a progress box, and Esc cancels. A
-cancelled copy leaves the part that was already copied.
+move run on a worker thread with a progress bar (percent, amount, speed and time
+left), and Esc cancels, also in the middle of a large file. A cancelled
+copy leaves the files that were finished and removes the one in progress.
 
 The viewer reads the first 4 MiB of a file. It picks hex for binary files
 and text otherwise, understands UTF-8 and UTF-16, and replaces control
@@ -231,6 +240,5 @@ Next:
 
 1. Acting on search results as a list (copy, move, delete).
 2. Archives as real panes, and more formats than zip.
-3. Byte level progress for single large files.
 4. Code signing for releases.
 5. Graphical front end on the same core.

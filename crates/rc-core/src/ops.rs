@@ -17,6 +17,8 @@ pub struct Control {
     files_done: AtomicU64,
     skipped: AtomicU64,
     kept: AtomicU64,
+    bytes_done: AtomicU64,
+    bytes_total: AtomicU64,
     current: Mutex<String>,
 }
 
@@ -47,6 +49,28 @@ impl Control {
     /// Name of the file being worked on.
     pub fn current(&self) -> String {
         self.current.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    /// Bytes copied so far and how many there are in all. The total is
+    /// zero until it has been counted, and stays zero for work that is
+    /// not measured in bytes.
+    pub fn bytes(&self) -> (u64, u64) {
+        (self.bytes_done.load(Ordering::Relaxed), self.bytes_total.load(Ordering::Relaxed))
+    }
+
+    /// Say how many bytes the whole job has to copy.
+    pub fn set_bytes_total(&self, total: u64) {
+        self.bytes_total.store(total, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_bytes(&self, count: u64) {
+        self.bytes_done.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Bytes done are `base` plus `within` bytes of the current file.
+    #[cfg(windows)]
+    fn set_bytes(&self, base: u64, within: u64) {
+        self.bytes_done.store(base + within, Ordering::Relaxed);
     }
 
     /// An error when a cancel was asked for, so `?` can stop a loop.
@@ -508,9 +532,135 @@ fn copy_tree(src: &Path, target: &Path, merge: bool, control: &Control) -> io::R
             format!("{} already exists", target.display()),
         ));
     }
-    fs::copy(src, target)?;
+    copy_file(src, target, merge, control)?;
     control.files_done.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+/// The size of everything `sources` will copy, for the progress bar.
+/// Links to folders are not counted, as they are not copied.
+pub fn total_size(sources: &[PathBuf], control: &Control) -> u64 {
+    sources
+        .iter()
+        .map(|source| match fs::symlink_metadata(source) {
+            Ok(meta) if meta.is_dir() && !is_link(&meta) => dir_size(source, control),
+            Ok(meta) if meta.is_dir() => 0,
+            Ok(_) => fs::metadata(source).map(|m| m.len()).unwrap_or(0),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Copy one file with Windows' own copy, which keeps times, attributes and
+/// alternate data streams, reports progress while it runs, and can be
+/// cancelled in the middle of a large file.
+#[cfg(windows)]
+fn copy_file(src: &Path, target: &Path, merge: bool, control: &Control) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::CopyFileExW;
+
+    const PROGRESS_CONTINUE: u32 = 0;
+    const PROGRESS_CANCEL: u32 = 1;
+    const COPY_FILE_FAIL_IF_EXISTS: u32 = 1;
+    const ERROR_REQUEST_ABORTED: i32 = 1235;
+
+    struct State<'a> {
+        control: &'a Control,
+        /// Bytes that were done before this file started.
+        base: u64,
+    }
+
+    unsafe extern "system" fn progress(
+        _total: i64,
+        transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: u32,
+        _source: *mut c_void,
+        _destination: *mut c_void,
+        data: *const c_void,
+    ) -> u32 {
+        // SAFETY: `data` is the `State` passed to CopyFileExW below, which
+        // outlives the call.
+        let state = unsafe { &*data.cast::<State>() };
+        state.control.set_bytes(state.base, transferred.max(0) as u64);
+        if state.control.is_cancelled() {
+            PROGRESS_CANCEL
+        } else {
+            PROGRESS_CONTINUE
+        }
+    }
+
+    // The long form of the paths, so names beyond 260 characters work.
+    let from = fs::canonicalize(src)?;
+    let to = match (target.parent(), target.file_name()) {
+        (Some(parent), Some(name)) => fs::canonicalize(parent)?.join(name),
+        _ => target.to_path_buf(),
+    };
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(&from), wide(&to));
+    let state = State { control, base: control.bytes().0 };
+    let size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    // SAFETY: both paths are zero ended, and `state` lives until the call
+    // returns, which is the only time the callback runs.
+    let ok = unsafe {
+        CopyFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            Some(progress),
+            (&state as *const State).cast(),
+            std::ptr::null_mut(),
+            if merge { 0 } else { COPY_FILE_FAIL_IF_EXISTS },
+        )
+    };
+    if ok == 0 {
+        let err = io::Error::last_os_error();
+        // Windows removes the part it had written when a copy is cancelled.
+        return Err(if err.raw_os_error() == Some(ERROR_REQUEST_ABORTED) {
+            io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+        } else {
+            err
+        });
+    }
+    control.set_bytes(state.base, size);
+    Ok(())
+}
+
+/// Copy one file in pieces, so progress shows and a cancel takes effect in
+/// the middle of a large file. Permissions and the modified time are
+/// carried over. A cancelled copy removes the part it had written.
+#[cfg(not(windows))]
+fn copy_file(src: &Path, target: &Path, _merge: bool, control: &Control) -> io::Result<()> {
+    use std::io::{Read, Write};
+
+    let mut from = fs::File::open(src)?;
+    let meta = from.metadata()?;
+    let mut to = fs::File::create(target)?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let result = (|| -> io::Result<()> {
+        loop {
+            control.check()?;
+            let read = from.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            to.write_all(&buffer[..read])?;
+            control.add_bytes(read as u64);
+        }
+        to.flush()?;
+        to.set_permissions(meta.permissions())?;
+        if let Ok(modified) = meta.modified() {
+            to.set_modified(modified)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        drop(to);
+        let _ = fs::remove_file(target);
+    }
+    result
 }
 
 #[cfg(windows)]
@@ -703,6 +853,33 @@ mod tests {
         assert!(files_equal(&root.join("one.bin"), &root.join("two.bin"), &control).unwrap());
         assert!(!files_equal(&root.join("one.bin"), &root.join("three.bin"), &control).unwrap());
         assert!(!files_equal(&root.join("one.bin"), &root.join("abc.txt"), &control).unwrap());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copy_counts_bytes_and_a_cancel_leaves_no_half_file() {
+        let root = scratch("bytes");
+        fs::write(root.join("src/big.bin"), vec![3u8; 3_000_000]).unwrap();
+        let sources = [root.join("src")];
+        let control = Control::default();
+        let total = total_size(&sources, &control);
+        assert_eq!(total, 3_000_003);
+        control.set_bytes_total(total);
+        assert_eq!(control.bytes(), (0, total));
+
+        copy_to(&root.join("src"), &root.join("dest/src"), OnExist::Fail, &control).unwrap();
+        assert_eq!(control.bytes(), (total, total));
+        assert_eq!(fs::metadata(root.join("dest/src/big.bin")).unwrap().len(), 3_000_000);
+        // The copy keeps the modified time of the original.
+        let time = |path: PathBuf| fs::metadata(path).unwrap().modified().unwrap();
+        assert_eq!(time(root.join("dest/src/big.bin")), time(root.join("src/big.bin")));
+
+        // Cancelled before the first byte: an error, and nothing left behind.
+        let stopped = Control::default();
+        stopped.cancel();
+        let err = copy_file(&root.join("src/big.bin"), &root.join("dest/half.bin"), false, &stopped);
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!root.join("dest/half.bin").exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
