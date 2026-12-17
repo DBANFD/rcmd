@@ -40,7 +40,7 @@ on the first run.
 | Enter | Enter the selected folder, browse a `.zip`, or open the file with its default program |
 | Backspace | Parent folder, cursor lands on the folder you left |
 | Alt+Left, Alt+Right | Back and forward through the folders this pane visited |
-| Ctrl+G | Go to a typed path. Accepts `\\server\share`, `\\server`, `~`, `%VAR%`, relative paths and quoted paths. A file path goes to its folder with the cursor on the file |
+| Ctrl+G | Go to a typed path or server (`sftp://user@host/path`). Accepts `\\server\share`, `\\server`, `~`, `%VAR%`, relative paths and quoted paths. A file path goes to its folder with the cursor on the file |
 | Ctrl+D | Bookmarks: Enter goes there, `a` adds the current folder, `d` removes |
 | typing | Filter the pane to names that contain the text. Backspace edits it, Esc clears it |
 | Insert, Space | Mark or unmark the entry and step down (Space only while no filter is typed). Space on a folder also calculates its size |
@@ -104,6 +104,41 @@ lists the folder shares of that server (hidden ones ending in `$` show with
 Alt+H), and Backspace at the top of a share goes back to that list. A
 delete on a share has no recycle bin, so Windows asks before it deletes
 for good.
+
+## Servers (SFTP)
+
+Press Ctrl+G and type `sftp://user@host/path`. Leave out the user for your
+own user name, add `:port` after the host for a port other than 22, and
+leave out the path to start in the folder the server puts you in. A server
+folder is a normal pane: Enter, Backspace, history, bookmarks, filter, sort
+and marks all work.
+
+Signing in follows OpenSSH:
+
+1. The server's key is checked against `~/.ssh/known_hosts`. A server that
+   is not listed shows its SHA-256 fingerprint and asks; after a yes the
+   key is added to the file. A server whose key differs from the one on
+   record is refused, with no way to click through.
+2. The SSH agent is tried, then the key files `id_ed25519`, `id_ecdsa` and
+   `id_rsa` in `~/.ssh`. Key files with a passphrase work through the
+   agent only.
+3. If no key is accepted and the server takes passwords, rcmd asks for
+   one. It is used for that sign in and not saved.
+
+On a server:
+
+- F5 and F6 copy and move between this computer and the server, or within
+  the server, into the folder you give. F6 with just a new name renames.
+  When something is in the way you get the same overwrite, skip or keep
+  both choice, asked before anything is written.
+- F7 makes a folder, F3 views a file, F8 deletes. **A delete on a server
+  is for good**; there is no recycle bin.
+- Not there yet on a server: properties, hashes, search, the command line,
+  folder sizes, opening files with a local program, and reading
+  `~/.ssh/config`.
+
+`RCMD_SSH_DIR` points rcmd at another folder than `~/.ssh` for keys and
+`known_hosts`.
 
 Folders are read on a background thread. A folder that answers within a
 blink just appears; a slow one (a network share, a huge folder) shows

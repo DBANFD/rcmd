@@ -23,7 +23,10 @@ use ratatui::{DefaultTerminal, Frame};
 use rc_core::meta::{self, Facts, Stream, Trust, Zone};
 use rc_core::ops::{self, Control, OnExist};
 use rc_core::state::{self, PaneState, State};
+use rc_core::location::{local_user, Location, RemoteKey};
 use rc_core::search::{self, Found};
+use rc_core::sftp::{self, Answers, Outcome as SignIn};
+use rc_core::vfs;
 use rc_core::{drives, read_dir, Entry, Nav, Pane, Request, Sort, SortKey};
 
 mod archive_view;
@@ -103,6 +106,12 @@ enum Dialog {
     Bookmarks { selected: usize },
     Properties(Box<Props>),
     Archive(Box<ArchiveView>),
+    /// First contact with a server: show its key fingerprint and ask.
+    TrustHost { visit: Visit, fingerprint: String },
+    /// Ask for the password of the account on the server. Not echoed.
+    Password { visit: Visit, value: String },
+    /// Something the user has to read. Any key closes it.
+    Message { title: String, text: String },
     /// Search hits. Enter goes to the selected one.
     Results { root: PathBuf, hits: Vec<PathBuf>, more: bool, selected: usize },
     /// Which form of the path goes to the clipboard.
@@ -133,6 +142,10 @@ const SEARCH_LIMIT: usize = 5000;
 enum Bg {
     Stamps([Stamp; 2]),
     Found { root: PathBuf, found: Found },
+    /// How a sign in went, with the server's start folder when it worked.
+    SignedIn { visit: Visit, outcome: SignIn, home: Option<String> },
+    /// The start of a file on a server, for the viewer.
+    Bytes { name: String, result: Result<(Vec<u8>, u64), String> },
     /// Where a typed path leads, and whether it is a file.
     GoTo { index: usize, path: PathBuf, is_file: bool },
     DirSize { path: PathBuf, size: u64 },
@@ -154,11 +167,30 @@ struct Props {
 }
 
 /// A copy or move that is ready to run.
+#[derive(Clone)]
 struct Transfer {
     sources: Vec<PathBuf>,
     /// For one source the final path, for several the folder they go into.
+    /// With a server involved it is always the folder.
     target: PathBuf,
     moving: bool,
+    /// One side is on a server.
+    remote: bool,
+}
+
+/// A folder on a server that a pane wants to show once signed in.
+struct Visit {
+    index: usize,
+    key: RemoteKey,
+    /// Path on the server; empty for the folder the server starts in.
+    path: String,
+    select: Option<String>,
+    answers: Answers,
+}
+
+/// True for the address of a place on a server.
+fn is_remote(path: &Path) -> bool {
+    path.to_string_lossy().to_lowercase().starts_with("sftp://")
 }
 
 enum InputAction {
@@ -191,6 +223,9 @@ enum JobKind {
 struct Job {
     label: String,
     kind: JobKind,
+    /// For a transfer with a server: what to offer again when the server
+    /// reports that something is in the way.
+    retry: Option<Transfer>,
     control: Arc<Control>,
     handle: JoinHandle<io::Result<()>>,
 }
@@ -293,6 +328,20 @@ impl App {
         if select.is_some() {
             request.select = select;
         }
+        match Location::parse(&request.dir, &local_user()) {
+            Some(Location::Remote { key, path }) if sftp::connected(&key).is_none() || path.is_empty() => {
+                // Sign in first (or find out where the server starts us);
+                // the visit continues when that is done.
+                let visit = Visit { index, key, path, select: request.select, answers: Answers::default() };
+                self.sign_in(visit);
+                return;
+            }
+            None => {
+                self.status = format!("{} is not a usable server address", request.dir.display());
+                return;
+            }
+            _ => {}
+        }
         let (tx, result) = mpsc::channel();
         let (dir, show_hidden) = (request.dir.clone(), request.show_hidden);
         thread::spawn(move || {
@@ -303,6 +352,85 @@ impl App {
             Ok(listing) => self.show_loaded(index, request, listing),
             // Replaces an older slow read for the same pane, if any.
             Err(_) => self.loading[index] = Some(Loading { request, result }),
+        }
+    }
+
+    /// Connect to the server of `visit` in the background.
+    fn sign_in(&mut self, visit: Visit) {
+        self.status = format!("Connecting to {}...", visit.key.url());
+        self.spawn_background(move || {
+            let outcome = match sftp::connected(&visit.key) {
+                Some(_) => SignIn::Connected,
+                None => sftp::connect(&visit.key, &visit.answers),
+            };
+            let home = sftp::connected(&visit.key).and_then(|fs| fs.home().ok());
+            Bg::SignedIn { visit, outcome, home }
+        });
+    }
+
+    fn signed_in(&mut self, mut visit: Visit, outcome: SignIn, home: Option<String>) {
+        self.status.clear();
+        // Whatever was typed is not needed any more.
+        visit.answers.password = None;
+        match outcome {
+            SignIn::Connected => {
+                let path = if visit.path.is_empty() { home.unwrap_or_else(|| "/".into()) } else { visit.path };
+                let dir = PathBuf::from(format!("{}{path}", visit.key.url()));
+                self.navigate(visit.index, Nav::To(dir), visit.select);
+            }
+            SignIn::UnknownHost { fingerprint } => {
+                self.dialog = Dialog::TrustHost { visit, fingerprint };
+            }
+            SignIn::NeedPassword => self.dialog = Dialog::Password { visit, value: String::new() },
+            SignIn::HostChanged { fingerprint } => {
+                self.dialog = Dialog::Message {
+                    title: "SERVER KEY CHANGED, NOT CONNECTING".into(),
+                    text: format!(
+                        "{} now shows a different key than the one on record:\n\n{fingerprint}\n\n\
+                         Either the server was reinstalled, or someone is in between.\n\
+                         rcmd will not connect. If the change is expected, remove the\n\
+                         old line for this server from known_hosts and try again.",
+                        visit.key.url()
+                    ),
+                };
+            }
+            SignIn::Failed(reason) => {
+                self.status = format!("Could not connect to {}: {reason}", visit.key.url());
+            }
+        }
+    }
+
+    fn on_trust_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') => {
+                if let Dialog::TrustHost { mut visit, .. } = std::mem::replace(&mut self.dialog, Dialog::None) {
+                    visit.answers.trust_host = true;
+                    self.sign_in(visit);
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('n') => self.dialog = Dialog::None,
+            _ => {}
+        }
+    }
+
+    fn on_password_key(&mut self, key: KeyEvent) {
+        let Dialog::Password { value, .. } = &mut self.dialog else { return };
+        match key.code {
+            KeyCode::Esc => self.dialog = Dialog::None,
+            KeyCode::Backspace => {
+                value.pop();
+            }
+            KeyCode::Enter => {
+                if let Dialog::Password { mut visit, value } = std::mem::replace(&mut self.dialog, Dialog::None) {
+                    visit.answers.password = Some(value);
+                    self.sign_in(visit);
+                }
+            }
+            _ => {
+                if let Some(c) = typed_char(&key) {
+                    value.push(c);
+                }
+            }
         }
     }
 
@@ -392,6 +520,9 @@ impl App {
             Dialog::Properties(_) => self.on_properties_key(key),
             Dialog::Results { .. } => self.on_results_key(key),
             Dialog::Archive(_) => self.on_archive_key(key),
+            Dialog::TrustHost { .. } => self.on_trust_key(key),
+            Dialog::Password { .. } => self.on_password_key(key),
+            Dialog::Message { .. } => self.dialog = Dialog::None,
             Dialog::CopyPath { .. } => self.on_copy_path_key(key),
             Dialog::Help => self.dialog = Dialog::None,
         }
@@ -412,6 +543,14 @@ impl App {
             self.bg_pending = self.bg_pending.saturating_sub(1);
             match result {
                 Bg::Stamps(stamps) => self.apply_stamps(stamps),
+                Bg::SignedIn { visit, outcome, home } => self.signed_in(visit, outcome, home),
+                Bg::Bytes { name, result } => match result {
+                    Ok((bytes, total)) => {
+                        self.status.clear();
+                        self.dialog = Dialog::Viewer(Viewer::from_bytes(name, bytes, total));
+                    }
+                    Err(err) => self.status = format!("Could not read {name}: {err}"),
+                },
                 Bg::GoTo { index, path, is_file } => {
                     self.status.clear();
                     // For a file, show its folder with the cursor on it.
@@ -567,7 +706,7 @@ impl App {
     /// Work out the size of the folder under the cursor, in the background.
     fn measure_selected_folder(&mut self) {
         let Some(entry) = self.panes[self.active].selected_entry() else { return };
-        if !entry.is_dir {
+        if !entry.is_dir || is_remote(&entry.path) {
             return;
         }
         let path = entry.path.clone();
@@ -625,6 +764,14 @@ impl App {
     /// Carry out a bound action in the active pane.
     fn perform(&mut self, action: Action) {
         let pane = &mut self.panes[self.active];
+        let local_only = matches!(
+            action,
+            Action::Properties | Action::CompareFiles | Action::Search | Action::CommandLine
+        );
+        if local_only && is_remote(&pane.cwd) {
+            self.status = "That works on local folders only, not on a server yet.".into();
+            return;
+        }
         match action {
             Action::Help => self.dialog = Dialog::Help,
             Action::Properties => self.show_properties(),
@@ -710,6 +857,10 @@ impl App {
         let Some(entry) = self.panes[self.active].selected_entry() else { return };
         if entry.is_dir {
             self.navigate(self.active, Nav::Enter, None);
+            return;
+        }
+        if is_remote(&entry.path) {
+            self.status = "On a server: F3 views the file, F5 copies it to the other pane.".into();
             return;
         }
         if rc_core::archive::is_archive(&entry.name) {
@@ -826,6 +977,16 @@ impl App {
             self.status = "F3 shows files. Enter opens a folder.".into();
             return;
         }
+        if is_remote(&entry.path) {
+            // Fetch the start of the file in the background.
+            let (path, name) = (entry.path.clone(), entry.path.display().to_string());
+            self.status = format!("Reading {}...", entry.name);
+            self.spawn_background(move || Bg::Bytes {
+                result: vfs::read_start(&path, viewer::CAP).map_err(|err| err.to_string()),
+                name,
+            });
+            return;
+        }
         match Viewer::open(&entry.path) {
             Ok(viewer) => self.dialog = Dialog::Viewer(viewer),
             Err(err) => self.status = format!("Could not read {}: {err}", entry.name),
@@ -915,6 +1076,10 @@ impl App {
         }
         let base = self.panes[self.active].cwd.clone();
         match action {
+            InputAction::MakeDir if is_remote(&base) => {
+                let label = format!("New folder {}", value.trim());
+                self.start_job(label, JobKind::Delete, move |_| vfs::make_dir(&base, &value));
+            }
             InputAction::MakeDir => match ops::make_dir(&base, &value) {
                 Ok(path) => {
                     // Show it in both panes and put the cursor on it here.
@@ -936,6 +1101,11 @@ impl App {
     /// name; several items always go into an existing folder. When
     /// something is in the way, ask first.
     fn start_transfer(&mut self, sources: Vec<PathBuf>, typed: &str, base: &Path, moving: bool) {
+        let text = typed.trim();
+        if is_remote(base) || is_remote(Path::new(text)) {
+            self.start_remote_transfer(sources, text, base, moving);
+            return;
+        }
         let (target, existing) = if let [src] = sources.as_slice() {
             let target = ops::resolve_target(src, typed, base);
             let existing = usize::from(std::fs::symlink_metadata(&target).is_ok());
@@ -946,12 +1116,36 @@ impl App {
             let existing = ops::existing_targets(&sources, &dest);
             (dest, existing)
         };
-        let transfer = Transfer { sources, target, moving };
+        let transfer = Transfer { sources, target, moving, remote: false };
         if existing > 0 {
             self.dialog = Dialog::Conflict { transfer, existing };
         } else {
             self.run_transfer(transfer, OnExist::Fail);
         }
+    }
+
+    /// A copy or move where the source, the destination or both are on a
+    /// server. The items always go into the destination folder under
+    /// their own names, except that F6 with just a new name renames.
+    fn start_remote_transfer(&mut self, sources: Vec<PathBuf>, text: &str, base: &Path, moving: bool) {
+        let plain_name = !text.contains(['/', '\\']);
+        if let ([source], true, true, true) = (sources.as_slice(), moving, plain_name, is_remote(base)) {
+            let (source, new_name) = (source.clone(), text.to_string());
+            let label = format!("Rename to {new_name}");
+            self.start_job(label, JobKind::Delete, move |_| vfs::rename_in_place(&source, &new_name));
+            return;
+        }
+        // A full local path or a server address is taken as typed;
+        // anything else is a folder below the current one.
+        let target = if is_remote(Path::new(text)) || Path::new(text).is_absolute() {
+            PathBuf::from(text)
+        } else {
+            match Location::parse(base, &local_user()) {
+                Some(place) => text.split(['/', '\\']).filter(|p| !p.is_empty()).fold(place, |at, part| at.join(part)).to_path(),
+                None => return,
+            }
+        };
+        self.run_transfer(Transfer { sources, target, moving, remote: true }, OnExist::Fail);
     }
 
     fn on_conflict_key(&mut self, key: KeyEvent) {
@@ -972,7 +1166,21 @@ impl App {
 
     /// Start the copy or move on the worker thread.
     fn run_transfer(&mut self, transfer: Transfer, on_exist: OnExist) {
-        let Transfer { sources, target, moving } = transfer;
+        if transfer.remote {
+            let verb = if transfer.moving { "Move" } else { "Copy" };
+            let label = format!("{verb} {} to {}", describe(&transfer.sources), transfer.target.display());
+            let work = transfer.clone();
+            self.start_job(label, JobKind::Transfer, move |control| {
+                vfs::transfer(&work.sources, &work.target, work.moving, on_exist, control)
+            });
+            // Only the first try may come back with "already there".
+            if let (Some(job), OnExist::Fail) = (&mut self.job, on_exist) {
+                job.retry = Some(transfer);
+            }
+            self.panes[self.active].clear_marks();
+            return;
+        }
+        let Transfer { sources, target, moving, .. } = transfer;
         let verb = if moving { "Move" } else { "Copy" };
         let label = match sources.len() {
             1 => format!("{verb} to {}", target.display()),
@@ -996,7 +1204,11 @@ impl App {
                     return;
                 };
                 let label = format!("Delete {}", describe(&paths));
-                self.start_job(label, JobKind::Delete, move |_| ops::delete_to_trash(&paths));
+                if paths.iter().any(|path| is_remote(path)) {
+                    self.start_job(label, JobKind::Transfer, move |control| vfs::remove_paths(&paths, control));
+                } else {
+                    self.start_job(label, JobKind::Delete, move |_| ops::delete_to_trash(&paths));
+                }
                 self.panes[self.active].clear_marks();
             }
             KeyCode::Esc | KeyCode::Char('n') => self.dialog = Dialog::None,
@@ -1013,7 +1225,7 @@ impl App {
         let control = Arc::new(Control::default());
         let worker = Arc::clone(&control);
         let handle = thread::spawn(move || work(&worker));
-        self.job = Some(Job { label, kind, control, handle });
+        self.job = Some(Job { label, kind, retry: None, control, handle });
     }
 
     fn finish_job_if_done(&mut self) {
@@ -1023,7 +1235,17 @@ impl App {
         let Some(job) = self.job.take() else { return };
         let skipped = job.control.skipped();
         let kept = job.control.kept();
-        self.status = match job.handle.join() {
+        let result = job.handle.join();
+        // A server said something is in the way, before anything was
+        // written: ask what to do, as for local copies.
+        if let (Ok(Err(err)), Some(transfer)) = (&result, job.retry) {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                self.status = err.to_string();
+                self.dialog = Dialog::Conflict { transfer, existing: 1 };
+                return;
+            }
+        }
+        self.status = match result {
             Ok(Ok(())) if skipped > 0 => {
                 format!("{}: done, {skipped} links to folders were skipped", job.label)
             }
@@ -1145,6 +1367,9 @@ impl App {
             }
             Dialog::Conflict { transfer, existing } => {
                 let what = match transfer.sources.len() {
+                    _ if transfer.remote => {
+                        format!("Something with the same name is already in {}.", transfer.target.display())
+                    }
                     1 => format!("{} already exists.", transfer.target.display()),
                     count => format!(
                         "{existing} of {count} items already exist in {}.",
@@ -1167,11 +1392,36 @@ impl App {
                 draw_box(frame, main, title, &text);
             }
             Dialog::ConfirmDelete { paths } => {
+                let question = if paths.iter().any(|path| is_remote(path)) {
+                    "DELETE FOR GOOD? A server has no recycle bin."
+                } else {
+                    "Move to the recycle bin?"
+                };
                 let text = format!(
-                    "{}\n\nMove to the recycle bin?\nEnter or y deletes, Esc or n cancels",
+                    "{}\n\n{question}\nEnter or y deletes, Esc or n cancels",
                     describe(paths)
                 );
                 draw_box(frame, main, "Delete", &text);
+            }
+            Dialog::TrustHost { visit, fingerprint } => {
+                let text = format!(
+                    "{} is not known yet. Its key fingerprint is\n\n{fingerprint}\n\n\
+                     Check it against the server before you say yes.\n\
+                     y  trust it and remember the key in known_hosts\n\
+                     n  do not connect",
+                    visit.key.url()
+                );
+                draw_box(frame, main, "Unknown server", &text);
+            }
+            Dialog::Password { visit, value } => {
+                let text = format!(
+                    "{}_\n\nNot saved anywhere. Enter signs in, Esc cancels",
+                    "*".repeat(value.chars().count())
+                );
+                draw_box(frame, main, &format!("Password for {}", visit.key.url()), &text);
+            }
+            Dialog::Message { title, text } => {
+                draw_box(frame, main, title, &format!("{text}\n\nAny key closes"));
             }
         }
     }
@@ -1396,6 +1646,7 @@ F3            view file            F4 in the viewer: text or hex
 Alt+C         compare the two files under the cursors
 Alt+D         mark what differs between the two panes
 Alt+F7/Ctrl+F find by name below this folder
+Ctrl+G        also takes sftp://user@host/path to open a server
 Ctrl+G        go to a typed path, also \\\\server\\share or \\\\server
 Ctrl+O        run a command in this folder
 Enter on a .zip browses it; F5 there unpacks to the other pane

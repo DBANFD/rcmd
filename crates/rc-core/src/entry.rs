@@ -24,6 +24,14 @@ pub struct Entry {
 /// On Windows, `\\server` without a share lists the folder shares of that
 /// server.
 pub fn read_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+    use crate::location::{local_user, Location};
+    match Location::parse(dir, &local_user()) {
+        Some(Location::Remote { key, path }) => {
+            return crate::sftp::list_entries(&key, &path, show_hidden);
+        }
+        None => return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a valid server address")),
+        Some(Location::Local(_)) => {}
+    }
     #[cfg(windows)]
     if let Some(server) = crate::location::unc_server(&dir.to_string_lossy()) {
         return crate::shares::list(server, show_hidden);

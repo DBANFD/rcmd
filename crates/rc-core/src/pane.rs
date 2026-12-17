@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::entry::{read_dir, sort_entries, Entry, Sort, SortKey};
+use crate::location::{local_user, Location};
 
 /// State of one file pane: where it is, what it shows, what is selected.
 #[derive(Debug)]
@@ -98,9 +99,8 @@ impl Pane {
     pub fn plan(&self, nav: Nav) -> Option<Request> {
         let leaving = |dir: &Path| {
             // Coming out of a folder into its parent, land on that folder.
-            (self.cwd.parent() == Some(dir))
-                .then(|| self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .flatten()
+            let place = Location::parse(&self.cwd, &local_user())?;
+            (place.parent()?.to_path() == dir).then(|| place.name()).flatten()
         };
         let (dir, kind, select) = match nav {
             Nav::To(dir) => (dir, Kind::Visit, None),
@@ -119,9 +119,10 @@ impl Pane {
                 if let Some((server, share)) = crate::location::unc_share_parent(&here) {
                     (PathBuf::from(server), Kind::Visit, Some(share.to_string()))
                 } else {
-                    let parent = self.cwd.parent()?.to_path_buf();
-                    let select = leaving(&parent);
-                    (parent, Kind::Visit, select)
+                    // Works for local folders and for server addresses.
+                    let place = Location::parse(&self.cwd, &local_user())?;
+                    let parent = place.parent()?.to_path();
+                    (parent, Kind::Visit, place.name())
                 }
             }
             Nav::Back => {

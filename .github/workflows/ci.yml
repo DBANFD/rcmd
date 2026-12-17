@@ -32,6 +32,31 @@ jobs:
         run: cargo build --locked --all-targets
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
+      # A throwaway SFTP server for the integration test in rc-core.
+      - name: Start SFTP test server (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m pip install --quiet asyncssh
+          mkdir -p "$RUNNER_TEMP/sftp"
+          nohup python3 crates/rc-core/tests/support/sftp_server.py 2299 "$RUNNER_TEMP/sftp" > "$RUNNER_TEMP/sftp/server.log" 2>&1 &
+          for i in $(seq 1 60); do grep -q READY "$RUNNER_TEMP/sftp/server.log" && break; sleep 1; done
+          cat "$RUNNER_TEMP/sftp/server.log"
+          echo "RCMD_TEST_SFTP_PORT=2299" >> "$GITHUB_ENV"
+          echo "RCMD_TEST_SFTP_WORK=$RUNNER_TEMP/sftp" >> "$GITHUB_ENV"
+      - name: Start SFTP test server (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          python -m pip install --quiet asyncssh
+          $work = Join-Path $env:RUNNER_TEMP "sftp"
+          New-Item -ItemType Directory -Force $work | Out-Null
+          Start-Process python -ArgumentList "crates/rc-core/tests/support/sftp_server.py", "2299", $work -RedirectStandardOutput "$work\server.log" -RedirectStandardError "$work\server.err" -WindowStyle Hidden
+          for ($i = 0; $i -lt 60; $i++) {
+            if (Select-String -Quiet -Pattern READY -Path "$work\server.log" -ErrorAction SilentlyContinue) { break }
+            Start-Sleep 1
+          }
+          Get-Content "$work\server.log", "$work\server.err" -ErrorAction SilentlyContinue
+          "RCMD_TEST_SFTP_PORT=2299" >> $env:GITHUB_ENV
+          "RCMD_TEST_SFTP_WORK=$work" >> $env:GITHUB_ENV
       - name: Test
         run: cargo test --locked -- --nocapture
       - name: Release build

@@ -57,6 +57,27 @@ impl Control {
         Ok(())
     }
 
+    pub(crate) fn note_file_done(&self) {
+        self.files_done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_kept(&self) {
+        self.kept.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_skipped(&self) {
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Check for a cancel and show `name` as the file being worked on.
+    pub(crate) fn begin_name(&self, name: &str) -> io::Result<()> {
+        self.check()?;
+        if let Ok(mut current) = self.current.lock() {
+            *current = name.to_string();
+        }
+        Ok(())
+    }
+
     fn begin(&self, path: &Path) -> io::Result<()> {
         if self.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
