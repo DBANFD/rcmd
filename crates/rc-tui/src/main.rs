@@ -133,6 +133,8 @@ const SEARCH_LIMIT: usize = 5000;
 enum Bg {
     Stamps([Stamp; 2]),
     Found { root: PathBuf, found: Found },
+    /// Where a typed path leads, and whether it is a file.
+    GoTo { index: usize, path: PathBuf, is_file: bool },
     DirSize { path: PathBuf, size: u64 },
     Trust { path: PathBuf, trust: Result<Trust, String> },
     Hash { path: PathBuf, hash: Result<String, String> },
@@ -166,6 +168,8 @@ enum InputAction {
     Search,
     /// Run the text as a command in the active folder.
     Run,
+    /// Go to the typed path.
+    GoTo,
 }
 
 struct DriveMenu {
@@ -408,6 +412,18 @@ impl App {
             self.bg_pending = self.bg_pending.saturating_sub(1);
             match result {
                 Bg::Stamps(stamps) => self.apply_stamps(stamps),
+                Bg::GoTo { index, path, is_file } => {
+                    self.status.clear();
+                    // For a file, show its folder with the cursor on it.
+                    let parent = path.parent().filter(|_| is_file).map(Path::to_path_buf);
+                    match (parent, path.file_name()) {
+                        (Some(parent), Some(name)) => {
+                            let name = name.to_string_lossy().into_owned();
+                            self.navigate(index, Nav::To(parent), Some(name));
+                        }
+                        _ => self.navigate(index, Nav::To(path), None),
+                    }
+                }
                 Bg::Found { root, found } => {
                     if found.hits.is_empty() {
                         self.status = "Nothing found.".into();
@@ -655,11 +671,33 @@ impl App {
                 let title = format!("Find by name below {} (* and ? allowed)", pane.cwd.display());
                 self.ask(title, InputAction::Search);
             }
+            Action::GoTo => {
+                // Start from the current path so it can be edited.
+                self.dialog = Dialog::Input {
+                    title: "Go to (path, \\\\server\\share, ~ or %VAR%)".into(),
+                    value: pane.cwd.display().to_string(),
+                    action: InputAction::GoTo,
+                };
+            }
             Action::CommandLine => {
                 let title = format!("Run in {}", pane.cwd.display());
                 self.ask(title, InputAction::Run);
             }
         }
+    }
+
+    /// Go where the typed text points. Whether it is a file or a folder
+    /// is looked up on a background thread, because a server that does
+    /// not answer can take a long time to say so.
+    fn go_to(&mut self, typed: &str, base: &Path) {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let env = |name: &str| std::env::var(name).ok();
+        let Some(path) = rc_core::location::resolve_typed(typed, base, home.as_deref(), env) else {
+            return;
+        };
+        let index = self.active;
+        self.status = format!("Going to {}...", path.display());
+        self.spawn_background(move || Bg::GoTo { index, is_file: path.is_file(), path });
     }
 
     /// Open an empty one line text box.
@@ -888,6 +926,7 @@ impl App {
             },
             InputAction::Search => self.start_search(value, base),
             InputAction::Run => self.pending_command = Some((value, base)),
+            InputAction::GoTo => self.go_to(&value, &base),
             InputAction::Copy(sources) => self.start_transfer(sources, &value, &base, false),
             InputAction::Move(sources) => self.start_transfer(sources, &value, &base, true),
         }
@@ -1357,6 +1396,7 @@ F3            view file            F4 in the viewer: text or hex
 Alt+C         compare the two files under the cursors
 Alt+D         mark what differs between the two panes
 Alt+F7/Ctrl+F find by name below this folder
+Ctrl+G        go to a typed path, also \\\\server\\share or \\\\server
 Ctrl+O        run a command in this folder
 Enter on a .zip browses it; F5 there unpacks to the other pane
 Space on a folder also works out its size

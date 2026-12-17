@@ -40,6 +40,7 @@ on the first run.
 | Enter | Enter the selected folder, browse a `.zip`, or open the file with its default program |
 | Backspace | Parent folder, cursor lands on the folder you left |
 | Alt+Left, Alt+Right | Back and forward through the folders this pane visited |
+| Ctrl+G | Go to a typed path. Accepts `\\server\share`, `\\server`, `~`, `%VAR%`, relative paths and quoted paths. A file path goes to its folder with the cursor on the file |
 | Ctrl+D | Bookmarks: Enter goes there, `a` adds the current folder, `d` removes |
 | typing | Filter the pane to names that contain the text. Backspace edits it, Esc clears it |
 | Insert, Space | Mark or unmark the entry and step down (Space only while no filter is typed). Space on a folder also calculates its size |
@@ -97,6 +98,13 @@ overwrites, and stored names that try to leave the target folder (`..`,
 absolute paths) are refused. This is a browser on top of the panes, not a
 pane of its own, so copy into an archive is not there.
 
+Network shares work through Windows: mapped drives are in the drive menu,
+and Ctrl+G takes a path like `\\server\share`. Going to `\\server` alone
+lists the folder shares of that server (hidden ones ending in `$` show with
+Alt+H), and Backspace at the top of a share goes back to that list. A
+delete on a share has no recycle bin, so Windows asks before it deletes
+for good.
+
 Folders are read on a background thread. A folder that answers within a
 blink just appears; a slow one (a network share, a huge folder) shows
 "loading" in the pane title while the keyboard keeps working. Both panes
@@ -140,7 +148,8 @@ Actions: `help`, `properties`, `view`, `copy`, `move`, `new-folder`,
 `delete`, `next-sort`, `reverse-sort`, `sort-name`, `sort-extension`,
 `sort-date`, `sort-size`, `quit`, `back`, `forward`, `bookmarks`, `mark`,
 `mark-all`, `reload`, `toggle-hidden`, `drive-left`, `drive-right`,
-`copy-path`, `compare-files`, `compare-panes`, `search`, `command-line`.
+`copy-path`, `compare-files`, `compare-panes`, `search`, `command-line`,
+`go-to`.
 
 ## Downloads
 

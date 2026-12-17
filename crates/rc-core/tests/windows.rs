@@ -273,3 +273,47 @@ fn clipboard_text_round_trips() {
         Err(err) => println!("SKIPPED clipboard: {err}"),
     }
 }
+
+#[test]
+fn a_server_lists_its_shares_and_up_from_a_share_goes_to_the_server() {
+    use rc_core::{location, read_dir, Nav, Pane};
+
+    // This machine as a server. Needs the Server service, which a test
+    // machine may not run, so a refusal is reported and not a failure.
+    let shares = match read_dir(Path::new("\\\\localhost"), true) {
+        Ok(shares) => shares,
+        Err(err) => {
+            println!("SKIPPED shares on localhost: {err}");
+            return;
+        }
+    };
+    let names: Vec<&str> = shares.iter().map(|s| s.name.as_str()).collect();
+    println!("shares on localhost: {names:?}");
+    assert!(shares.iter().all(|s| s.is_dir));
+    // Hidden shares end in a dollar sign and are left out unless asked for.
+    let visible = read_dir(Path::new("\\\\localhost"), false).unwrap();
+    assert!(visible.iter().all(|s| !s.name.ends_with('$')));
+    assert!(visible.len() <= shares.len());
+
+    let Some(share) = shares.iter().find(|s| s.name.eq_ignore_ascii_case("C$")) else {
+        println!("SKIPPED walking a share: no C$ on this machine");
+        return;
+    };
+    assert_eq!(location::unc_share_parent(&share.path.to_string_lossy()).unwrap().1, share.name);
+    let mut pane = Pane::open(PathBuf::from("\\\\localhost"), Default::default(), true);
+    pane.select_name(&share.name);
+    if !pane.enter() {
+        println!("SKIPPED walking a share: {:?}", pane.error);
+        return;
+    }
+    assert_eq!(pane.cwd, share.path);
+    assert!(!pane.entries.is_empty(), "C$ shows the content of the C drive");
+
+    // Up from the top of the share lands on the server, cursor on the share.
+    let request = pane.plan(Nav::Up).expect("a share has the server above it");
+    assert_eq!(request.dir, PathBuf::from("\\\\localhost"));
+    pane.go_up();
+    assert_eq!(pane.cwd, PathBuf::from("\\\\localhost"));
+    assert_eq!(pane.selected_entry().unwrap().name, share.name);
+    assert!(pane.plan(Nav::Up).is_none(), "nothing above a server");
+}

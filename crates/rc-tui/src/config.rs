@@ -87,10 +87,11 @@ pub enum Action {
     ComparePanes,
     Search,
     CommandLine,
+    GoTo,
 }
 
 /// Names used in the config file, with the default keys.
-const ACTIONS: [(&str, Action, &[&str]); 28] = [
+const ACTIONS: [(&str, Action, &[&str]); 29] = [
     ("help", Action::Help, &["f1"]),
     ("properties", Action::Properties, &["f2"]),
     ("view", Action::View, &["f3"]),
@@ -119,6 +120,7 @@ const ACTIONS: [(&str, Action, &[&str]); 28] = [
     ("compare-panes", Action::ComparePanes, &["alt+d"]),
     ("search", Action::Search, &["alt+f7", "ctrl+f"]),
     ("command-line", Action::CommandLine, &["ctrl+o"]),
+    ("go-to", Action::GoTo, &["ctrl+g"]),
 ];
 
 type Key = (KeyCode, KeyModifiers);

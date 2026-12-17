@@ -20,7 +20,14 @@ pub struct Entry {
 /// List a directory in the default order: directories first, then files,
 /// each sorted by name without regard to case. Entries that cannot be read are skipped, so one
 /// locked file never hides the rest of the folder.
+///
+/// On Windows, `\\server` without a share lists the folder shares of that
+/// server.
 pub fn read_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+    #[cfg(windows)]
+    if let Some(server) = crate::location::unc_server(&dir.to_string_lossy()) {
+        return crate::shares::list(server, show_hidden);
+    }
     let mut entries = Vec::new();
     for item in fs::read_dir(dir)? {
         let Ok(item) = item else { continue };

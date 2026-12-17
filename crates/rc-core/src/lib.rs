@@ -5,12 +5,15 @@
 
 mod drives;
 mod entry;
+pub mod location;
 pub mod archive;
 pub mod clipboard;
 pub mod meta;
 pub mod ops;
 mod pane;
 pub mod search;
+#[cfg(windows)]
+pub mod shares;
 pub mod state;
 pub mod view;
 
