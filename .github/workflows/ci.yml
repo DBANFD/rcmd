@@ -92,6 +92,14 @@ jobs:
       - name: Release build
         if: runner.os == 'Windows'
         run: cargo build --locked --release -p rc-tui
+      # The exe must run on a machine without the Visual C++ runtime.
+      - name: Check rcmd.exe needs no runtime DLL
+        if: runner.os == 'Windows'
+        run: |
+          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("target/release/rcmd.exe"))
+          $found = [regex]::Matches($text, "(?i)(VCRUNTIME\d+|MSVCP\d+|api-ms-win-crt-[a-z0-9-]+)\.dll") | ForEach-Object Value | Sort-Object -Unique
+          if ($found) { Write-Error "rcmd.exe depends on: $($found -join ', ')"; exit 1 }
+          "rcmd.exe has no C runtime DLL dependency"
       - name: Upload rcmd.exe
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
